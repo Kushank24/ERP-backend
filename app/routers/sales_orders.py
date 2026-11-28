@@ -308,7 +308,7 @@ def _serialize_so(db: Session, so_id: int) -> dict:
             """
             SELECT id, invoice_number, company_name, company_location, company_contact, company_gstin,
                    sales_date, delivery_date, actual_delivery_date, total_amount, status, gst_rate,
-                   payment_status, dispatch_status,
+                   payment_status, dispatch_status, delivery_status,
                    delivery_details, notes, created_at, updated_at, payment_received, payment_amount,
                    COALESCE(round_off, 0) AS round_off, COALESCE(round_off_mode, 'none') AS round_off_mode,
                    COALESCE(additional_costs, '[]'::jsonb) AS additional_costs,
@@ -609,7 +609,7 @@ def list_so(
     rows = db.execute(
         text(f"""
             SELECT id, invoice_number, company_name, total_amount, status,
-                   payment_status, dispatch_status,
+                   payment_status, dispatch_status, delivery_status,
                    sales_date, created_at, payment_received, payment_amount,
                    email_last_sent_at
             FROM sales_orders {where}
@@ -688,11 +688,11 @@ def create_so(
             """
             INSERT INTO sales_orders (
               invoice_number, company_name, company_location, company_contact, company_gstin,
-              sales_date, delivery_date, total_amount, status, payment_status, dispatch_status,
+              sales_date, delivery_date, total_amount, status, payment_status, dispatch_status, delivery_status,
               gst_rate, delivery_details, notes, invoice_document, eway_bill_document, lr_copy_document
             )
             VALUES (
-              :inv, :cname, :cloc, :ccon, :gstin, :sdate, :ddate, :total, 1, 1, :dispatch,
+              :inv, :cname, :cloc, :ccon, :gstin, :sdate, :ddate, :total, 1, 1, :dispatch, 'in_process',
               :grate, CAST(:details AS jsonb), :notes,
               CAST(:invoice_doc AS jsonb), CAST(:eway_doc AS jsonb), CAST(:lr_doc AS jsonb)
             )
@@ -949,6 +949,45 @@ def update_payment(so_id: int, body: PaymentUpdate, db: Session = Depends(get_db
             "id": so_id,
         },
     )
+    db.commit()
+    cache_bust("so")
+    return _serialize_so(db, so_id)
+
+
+class DeliveryStatusUpdate(BaseModel):
+    # 'in_process' = In Process, 'delivered' = Delivered
+    delivery_status: Literal["in_process", "delivered"]
+
+
+@router.patch("/{so_id}/delivery", dependencies=[Depends(require_module("sales_orders"))])
+def update_delivery_status(
+    so_id: int,
+    body: DeliveryStatusUpdate,
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    _ = user
+    row = db.execute(text("SELECT id FROM sales_orders WHERE id = :id"), {"id": so_id}).first()
+    if not row:
+        raise HTTPException(404, "Sales order not found")
+    if body.delivery_status == "delivered":
+        db.execute(
+            text(
+                "UPDATE sales_orders SET delivery_status = :st, "
+                "actual_delivery_date = COALESCE(actual_delivery_date, CURRENT_DATE), "
+                "updated_at = now() WHERE id = :id"
+            ),
+            {"st": body.delivery_status, "id": so_id},
+        )
+    else:
+        db.execute(
+            text(
+                "UPDATE sales_orders SET delivery_status = :st, "
+                "actual_delivery_date = NULL, "
+                "updated_at = now() WHERE id = :id"
+            ),
+            {"st": body.delivery_status, "id": so_id},
+        )
     db.commit()
     cache_bust("so")
     return _serialize_so(db, so_id)

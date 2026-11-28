@@ -189,6 +189,66 @@ def list_products(
     return result
 
 
+@router.get("/by-item")
+def products_using_item(
+    item: str = Query(min_length=1),
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """Reverse BOQ lookup: products whose bill of quantities contains this item name."""
+    _ = user
+    needle = item.strip()
+    if not needle:
+        raise HTTPException(400, "item is required")
+    key = f"products:by-item:{needle.lower()}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+
+    rows = db.execute(
+        text(
+            """
+            SELECT p.id, p.name, p.product_code, p.category, p.default_unit_price,
+                   b.id AS boq_id, b.name AS item_name, b.section_size, b.units,
+                   b.quantity, b.total_quantity_consumed
+            FROM products p
+            JOIN product_bill_of_quantity_relations r ON r.product_id = p.id
+            JOIN bill_of_quantities b ON b.id = r.bill_of_quantity_id
+            WHERE b.name ILIKE :q
+            ORDER BY p.name, b.name, b.section_size
+            """
+        ),
+        {"q": f"%{needle}%"},
+    ).mappings().all()
+
+    products: OrderedDict[int, dict] = OrderedDict()
+    for row in rows:
+        pid = row["id"]
+        if pid not in products:
+            products[pid] = {
+                "id": pid,
+                "name": row["name"],
+                "product_code": row["product_code"],
+                "category": row["category"],
+                "default_unit_price": row["default_unit_price"],
+                "matches": [],
+            }
+        products[pid]["matches"].append(
+            {
+                "id": row["boq_id"],
+                "name": row["item_name"],
+                "section_size": row["section_size"],
+                "units": row["units"],
+                "quantity": row["quantity"],
+                "total_quantity_consumed": row["total_quantity_consumed"],
+            }
+        )
+
+    result = {"item": needle, "products": list(products.values())}
+    cache_set(key, result, ttl=120)
+    return result
+
+
 @router.get("/specifications/catalog")
 def list_all_specifications(
     db: Session = Depends(get_db),

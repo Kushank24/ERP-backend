@@ -18,6 +18,15 @@ def _fmt_month(dt: datetime) -> str:
     return dt.strftime("%b %y")
 
 
+# Product-segment split for SO analytics.  Sales orders carry no product FK —
+# items store a name/code snapshot — so a sold line is classified by resolving
+# that snapshot back to `products` and reading its category.  Only injection
+# moulding has its own category; per the business rule everything else sold is
+# FRP, including lines whose snapshot no longer resolves to a product (those
+# are reported separately so the FRP figure stays auditable).
+INJECTION_MOULDING_CATEGORY = "Injection Moulding Products"
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # CRM ANALYTICS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1056,12 +1065,15 @@ def so_analytics(
     if cached is not None:
         return cached
     date_filter = ""
+    so_date_filter = ""   # same predicate, qualified for queries that join sales_orders
     date_params: dict = {}
     if date_from:
         date_filter += " AND sales_date >= :date_from"
+        so_date_filter += " AND so.sales_date >= :date_from"
         date_params["date_from"] = date_from
     if date_to:
         date_filter += " AND sales_date <= :date_to"
+        so_date_filter += " AND so.sales_date <= :date_to"
         date_params["date_to"] = date_to
 
     totals_row = db.execute(text(f"""
@@ -1140,6 +1152,67 @@ def so_analytics(
         for r in top_customers_rows
     ]
 
+    # Injection moulding vs FRP split.  `DISTINCT ON` in the lookup CTEs matters:
+    # two products share a code key and two share a name key, and a plain join
+    # would double-count those lines' revenue.  Code wins over name (it is the
+    # more specific key) via COALESCE.
+    segment_rows = db.execute(text(f"""
+        WITH prod_code AS (
+            SELECT DISTINCT ON (LOWER(TRIM(product_code)))
+                   LOWER(TRIM(product_code)) AS k, category
+            FROM products
+            WHERE NULLIF(TRIM(product_code), '') IS NOT NULL
+            ORDER BY LOWER(TRIM(product_code)), id
+        ),
+        prod_name AS (
+            SELECT DISTINCT ON (LOWER(TRIM(name)))
+                   LOWER(TRIM(name)) AS k, category
+            FROM products
+            ORDER BY LOWER(TRIM(name)), id
+        ),
+        sold AS (
+            SELECT i.sales_order_id,
+                   i.quantity_sold,
+                   i.total_price,
+                   COALESCE(pc.k, pn.k) IS NOT NULL         AS resolved,
+                   COALESCE(pc.category, pn.category)       AS category
+            FROM sales_order_items i
+            JOIN sales_orders so ON so.id = i.sales_order_id
+            LEFT JOIN prod_code pc ON pc.k = LOWER(TRIM(i.product_code))
+            LEFT JOIN prod_name pn ON pn.k = LOWER(TRIM(i.product_name))
+            WHERE 1=1{so_date_filter}
+        )
+        SELECT CASE WHEN category = :im_cat THEN 'injection_moulding' ELSE 'frp' END AS segment,
+               COUNT(*)                                          AS lines,
+               COUNT(DISTINCT sales_order_id)                    AS orders,
+               COALESCE(SUM(quantity_sold), 0)                   AS qty,
+               COALESCE(SUM(total_price), 0)                     AS revenue,
+               COUNT(*) FILTER (WHERE NOT resolved)              AS unresolved_lines,
+               COALESCE(SUM(total_price) FILTER (WHERE NOT resolved), 0) AS unresolved_revenue
+        FROM sold
+        GROUP BY 1
+    """), {**date_params, "im_cat": INJECTION_MOULDING_CATEGORY}).mappings().all()
+
+    by_segment = {r["segment"]: r for r in segment_rows}
+    segment_revenue_total = sum(float(r["revenue"] or 0) for r in segment_rows)
+    product_segments = []
+    for seg, label in (("injection_moulding", "Injection Moulding"), ("frp", "FRP Products")):
+        r = by_segment.get(seg)
+        revenue = float(r["revenue"] or 0) if r else 0.0
+        product_segments.append({
+            "segment":            seg,
+            "label":              label,
+            "lines":              int(r["lines"]   or 0) if r else 0,
+            "orders":             int(r["orders"]  or 0) if r else 0,
+            "quantity":           float(r["qty"]   or 0) if r else 0.0,
+            "revenue":            revenue,
+            "revenue_share":      round(100.0 * revenue / segment_revenue_total, 1) if segment_revenue_total else 0.0,
+            # Lines that fall in this segment only because their product snapshot
+            # no longer resolves — always 0 for injection moulding by definition.
+            "unresolved_lines":   int(r["unresolved_lines"] or 0) if r else 0,
+            "unresolved_revenue": float(r["unresolved_revenue"] or 0) if r else 0.0,
+        })
+
     result = {
         "totals": {
             "total":                    int(totals_row["total"]                    or 0),
@@ -1154,8 +1227,9 @@ def so_analytics(
             "overdue":                  int(totals_row["overdue"]                  or 0),
             "payment_collection_rate":  float(totals_row["payment_collection_rate"] or 0),
         },
-        "monthly":       monthly,
-        "top_customers": top_customers,
+        "monthly":          monthly,
+        "top_customers":    top_customers,
+        "product_segments": product_segments,
     }
     cache_set(key, result, ttl=300)
     return result

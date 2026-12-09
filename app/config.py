@@ -101,6 +101,21 @@ class Settings(BaseSettings):
     cloudinary_api_key: str = ""
     cloudinary_api_secret: str = ""
 
+    # ------------------------------------------------------------------ #
+    # LinkedIn (company page marketing posts)                             #
+    # ------------------------------------------------------------------ #
+    # From https://www.linkedin.com/developers/apps → your app → Auth tab.
+    # Requires the "Community Management API" product, which LinkedIn must
+    # approve before posting (not self-serve) — see LINKEDIN_SETUP.md.
+    linkedin_client_id: str = ""
+    linkedin_client_secret: str = ""
+    # Must exactly match a redirect URL registered on the LinkedIn app.
+    # Defaults to {base_url}/api/v1/linkedin-marketing/oauth/callback.
+    linkedin_redirect_uri: str = ""
+    # urn:li:organization:{id} — the numeric id is in your company page's
+    # admin URL, e.g. linkedin.com/company/12345678/admin/ → 12345678.
+    linkedin_organization_id: str = ""
+
     @property
     def supabase_admin_email_set(self) -> set[str]:
         """Lower-cased set of admin e-mails parsed from the env var."""

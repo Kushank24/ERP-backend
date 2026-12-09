@@ -14,10 +14,12 @@ MODULES = [
     "work_orders",
     "finished_goods",
     "email_campaigns",
+    "linkedin_marketing",
     "crm_analytics",
     "production_analytics",
     "po_analytics",
     "so_analytics",
+    "attendance",
     "settings",
 ]
 
@@ -34,6 +36,7 @@ _ROLE_MODULES: dict[str, list[str]] = {
         "production_analytics",
         "po_analytics",
         "so_analytics",
+        "attendance",
     ],
     "operator": [
         "dashboard",

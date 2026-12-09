@@ -297,6 +297,75 @@ def mark_bulk(
     db: Session = Depends(get_db),
     user: dict = Depends(require_module("attendance")),
 ):
-    """Used by 'mark the rest present' and 'fill Sundays' on the month grid."""
+    """Used by 'mark the rest present', its undo, and 'fill Sundays' on the month grid."""
     _ = user
     return _apply_marks(db, body.marks)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ANALYTICS
+# ─────────────────────────────────────────────────────────────────────────────
+
+@router.get("/analytics/{employee_id}")
+def employee_analytics(
+    employee_id: int,
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """
+    How many days this employee came vs didn't, over a date range.
+
+    Defaults to year-to-date. ``working_days`` excludes Sundays and holidays
+    (S/H) from the range — those were never days the employee was expected
+    in, so they're kept out of the attendance percentage rather than counted
+    against it.
+    """
+    _ = user
+    today = date.today()
+    to_date = to_date or today
+    from_date = from_date or date(to_date.year, 1, 1)
+    if from_date > to_date:
+        raise HTTPException(422, "from_date must not be after to_date")
+
+    emp = db.execute(text(
+        "SELECT id, name, employee_group, active FROM employees WHERE id = :id"
+    ), {"id": employee_id}).mappings().first()
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+
+    rows = db.execute(text("""
+        SELECT status, COUNT(*) AS cnt
+        FROM attendance
+        WHERE employee_id = :id AND attendance_date BETWEEN :from AND :to
+        GROUP BY status
+    """), {"id": employee_id, "from": from_date, "to": to_date}).mappings().all()
+    counts = {s: 0 for s in STATUSES}
+    for r in rows:
+        counts[r["status"]] = r["cnt"]
+
+    total_days = (to_date - from_date).days + 1
+    working_days = total_days - counts["S"] - counts["H"]
+    marked_working = counts["P"] + counts["A"] + counts["SL"] + counts["LW"]
+    unmarked_days = max(0, working_days - marked_working)
+    # Any working day the employee wasn't marked Present counts as a day they
+    # didn't come — absence, leave, or simply never marked.
+    not_came_days = working_days - counts["P"]
+
+    return {
+        "employee": dict(emp),
+        "from_date": from_date.isoformat(),
+        "to_date": to_date.isoformat(),
+        "total_days": total_days,
+        "working_days": working_days,
+        "present_days": counts["P"],
+        "absent_days": counts["A"],
+        "sick_leave_days": counts["SL"],
+        "leave_with_pay_days": counts["LW"],
+        "sunday_days": counts["S"],
+        "holiday_days": counts["H"],
+        "unmarked_days": unmarked_days,
+        "not_came_days": not_came_days,
+        "attendance_pct": round(counts["P"] / working_days * 100, 1) if working_days else 0.0,
+    }

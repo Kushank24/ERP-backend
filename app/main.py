@@ -14,6 +14,7 @@ from .logging_config import configure_logging
 from .db import SessionLocal
 from .routers import (
     analytics,
+    attendance,
     auth,
     catalog_products,
     companies,
@@ -21,6 +22,7 @@ from .routers import (
     email_campaigns,
     enquiries,
     finished_goods,
+    linkedin_marketing,
     materials,
     offers,
     products,
@@ -43,6 +45,15 @@ def _bootstrap_email_campaigns() -> None:
     db = SessionLocal()
     try:
         email_campaigns.ensure_tables_once(db)
+    finally:
+        db.close()
+
+
+@app.on_event("startup")
+def _bootstrap_linkedin_marketing() -> None:
+    db = SessionLocal()
+    try:
+        linkedin_marketing.ensure_tables_once(db)
     finally:
         db.close()
 
@@ -236,6 +247,15 @@ app.include_router(
 )
 # Campaign images are fetched by recipients' mail clients, which send no token.
 app.include_router(email_campaigns.public_router, prefix="/api/v1")
+app.include_router(
+    linkedin_marketing.router, prefix="/api/v1", dependencies=_gate("linkedin_marketing"),
+)
+# OAuth callback and compose-image previews are hit by LinkedIn's redirect /
+# the browser's <img> tag respectively, neither of which carries a bearer token.
+app.include_router(linkedin_marketing.public_router, prefix="/api/v1")
+app.include_router(
+    attendance.router, prefix="/api/v1", dependencies=_gate("attendance"),
+)
 app.include_router(
     analytics.router, prefix="/api/v1",
     dependencies=_gate("crm_analytics", "production_analytics", "po_analytics", "so_analytics"),

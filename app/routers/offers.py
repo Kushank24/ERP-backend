@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import re
 from datetime import date
 from typing import List, Optional
 
@@ -58,6 +59,35 @@ class OfferUpdate(OfferCreate):
 class StatusUpdate(BaseModel):
     status: str
     follow_up_comments: Optional[str] = None
+
+
+class ProformaInvoiceBody(BaseModel):
+    pi_number: str = Field(min_length=1, max_length=100)
+    pi_date: date = Field(default_factory=date.today)
+    po_number: Optional[str] = None
+    po_date: Optional[date] = None
+    dispatch_date: Optional[date] = None
+    payment_terms: Optional[str] = None
+
+
+def _indian_fy_label(d: date) -> str:
+    start_year = d.year if d.month >= 4 else d.year - 1
+    return f"{start_year}-{str(start_year + 1)[-2:]}"
+
+
+def _suggest_pi_number(db: Session, ref_date: Optional[date] = None) -> str:
+    fy = _indian_fy_label(ref_date or date.today())
+    prefix = f"ES/{fy}/PI/"
+    existing = db.execute(
+        text("SELECT pi_number FROM offers WHERE pi_number LIKE :prefix"),
+        {"prefix": f"{prefix}%"},
+    ).scalars().all()
+    max_seq = 0
+    for val in existing:
+        m = re.search(r"(\d+)\s*$", str(val or ""))
+        if m:
+            max_seq = max(max_seq, int(m.group(1)))
+    return f"{prefix}{max_seq + 1:04d}"
 
 
 def _calc_totals(items: list, packing_pct: float, freight: float, gst_pct: float) -> dict:
@@ -168,6 +198,15 @@ def get_price_history(
     result = [dict(r) for r in rows]
     cache_set(key, result, ttl=180)
     return result
+
+
+@router.get("/proforma-invoice/next-number")
+def get_next_pi_number(
+    pi_date: Optional[date] = None,
+    db: Session = Depends(get_db),
+    _user: dict = Depends(get_current_user),
+):
+    return {"pi_number": _suggest_pi_number(db, pi_date)}
 
 
 @router.get("")
@@ -471,6 +510,79 @@ def download_offer_pdf(
         io.BytesIO(pdf_bytes.getvalue()),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="Offer-{safe_num}{suffix}.pdf"'},
+    )
+
+
+@router.post("/{offer_id}/proforma-invoice", dependencies=[Depends(require_module("offers"))])
+def generate_proforma_invoice(
+    offer_id: int,
+    body: ProformaInvoiceBody,
+    db: Session = Depends(get_db),
+    _user: dict = Depends(get_current_user),
+):
+    offer = _serialize(db, offer_id)
+    if offer.get("status") not in ("accepted", "partial"):
+        raise HTTPException(
+            400,
+            "Performa Invoice can only be generated for accepted offers.",
+        )
+
+    items = offer.get("items") or []
+    if offer.get("status") == "partial":
+        items = [it for it in items if it.get("accepted") is not False]
+    if not items:
+        raise HTTPException(
+            400,
+            "No accepted items found on this offer to generate a Performa Invoice.",
+        )
+
+    pi_number = body.pi_number.strip()
+    po_number = body.po_number.strip() if body.po_number and body.po_number.strip() else None
+    payment_terms = (
+        body.payment_terms.strip()
+        if body.payment_terms and body.payment_terms.strip()
+        else None
+    )
+
+    db.execute(
+        text("""
+            UPDATE offers
+            SET pi_number        = :pi_number,
+                pi_date          = :pi_date,
+                pi_po_number     = :po_number,
+                pi_po_date       = :po_date,
+                pi_dispatch_date = :dispatch_date,
+                pi_payment_terms = :payment_terms,
+                pi_generated_at  = now()
+            WHERE id = :id
+        """),
+        {
+            "id": offer_id,
+            "pi_number": pi_number,
+            "pi_date": body.pi_date,
+            "po_number": po_number,
+            "po_date": body.po_date,
+            "dispatch_date": body.dispatch_date,
+            "payment_terms": payment_terms,
+        },
+    )
+    db.commit()
+    cache_bust("offers")
+
+    pi_data = {
+        "pi_number": pi_number,
+        "pi_date": body.pi_date,
+        "po_number": po_number,
+        "po_date": body.po_date,
+        "dispatch_date": body.dispatch_date,
+        "payment_terms": payment_terms,
+    }
+    pdf_bytes = _pdf_svc.generate_proforma_invoice_pdf({**offer, "items": items}, pi_data)
+    safe_pi = re.sub(r"[^A-Za-z0-9_.-]+", "-", pi_number).strip("-") or f"Offer-{offer_id}"
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes.getvalue()),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="PI-{safe_pi}.pdf"'},
     )
 
 

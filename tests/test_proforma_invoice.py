@@ -11,7 +11,11 @@ from fastapi.testclient import TestClient
 
 from app import db as db_module, deps as deps_module
 from app.main import app
-from app.pdf_service import PDFGenerationService
+from app.pdf_service import (
+    PDFGenerationService,
+    compute_pi_totals,
+    resolve_pi_item_description,
+)
 from app.routers.offers import _indian_fy_label, _suggest_pi_number
 
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
@@ -281,3 +285,62 @@ def test_proforma_invoice_partial_includes_only_accepted_items(
         assert [it["description"] for it in passed_items] == ["Accepted Tool"]
     finally:
         app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Height placeholder substitution & round-off up
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_pi_item_description_replaces_height_placeholder():
+    item_star = {
+        "description": "E-Safe Fibre Glass Single Step Ladder ES-SSL-H*",
+        "specifications": [
+            {"spec_name": "Side Rails", "value": "FRP Channel"},
+            {"spec_name": "Height", "value": "6 Feet"},
+        ],
+    }
+    assert (
+        resolve_pi_item_description(item_star)
+        == "E-Safe Fibre Glass Single Step Ladder ES-SSL-6 Feet"
+    )
+
+    item_no_star = {
+        "description": "ES-FL-H",
+        "specifications": [{"spec_name": "Total Height", "value": "8 ft"}],
+    }
+    assert resolve_pi_item_description(item_no_star) == "ES-FL-8 ft"
+
+    item_no_height_spec = {
+        "description": "E-Safe Fibre Glass Single Step Ladder ES-SSL-H*",
+        "specifications": [{"spec_name": "Shoes", "value": "Anti-skid"}],
+    }
+    assert (
+        resolve_pi_item_description(item_no_height_spec)
+        == "E-Safe Fibre Glass Single Step Ladder ES-SSL-H*"
+    )
+
+
+def test_compute_pi_totals_rounds_up_to_next_rupee():
+    offer = {"packing_charges_pct": 3.0, "freight_charges": 0.0, "gst_pct": 18.0}
+    items = [
+        {"quantity": 1, "unit_price": 4590.0, "total_price": 4590.0},
+        {"quantity": 1, "unit_price": 6120.0, "total_price": 6120.0},
+    ]
+    totals = compute_pi_totals(offer, items)
+    assert totals["subtotal"] == 10710.00
+    assert totals["packing_amt"] == 321.30
+    assert totals["assessable"] == 11031.30
+    assert totals["gst_amt"] == 1985.63
+    assert totals["raw_total"] == 13016.93
+    assert totals["round_off"] == 0.07
+    assert totals["grand_total"] == 13017.00
+
+
+def test_compute_pi_totals_has_zero_round_off_when_already_whole():
+    offer = {"packing_charges_pct": 0.0, "freight_charges": 0.0, "gst_pct": 18.0}
+    items = [{"quantity": 1, "unit_price": 1000.0, "total_price": 1000.0}]
+    totals = compute_pi_totals(offer, items)
+    assert totals["raw_total"] == 1180.00
+    assert totals["round_off"] == 0.0
+    assert totals["grand_total"] == 1180.00

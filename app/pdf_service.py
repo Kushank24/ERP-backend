@@ -4,8 +4,11 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 from xml.sax.saxutils import escape
 from typing import Any
+
+from .rounding import compute_round_off
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -16,6 +19,96 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 logger = logging.getLogger(__name__)
 
 _LOGO_PATH = os.path.join(os.path.dirname(__file__), "static", "esafe.png")
+
+
+def _extract_item_height(specs: list[dict[str, Any]]) -> str:
+    """Return the height specification value for an offer item, if present."""
+    if not specs:
+        return ""
+    by_name: dict[str, str] = {}
+    for s in specs:
+        name = str(s.get("spec_name") or "").strip().lower()
+        val = str(s.get("value") or "").strip()
+        if name and val:
+            by_name[name] = val
+
+    preferred = (
+        "height",
+        "total height",
+        "working platform height",
+        "maximum working height",
+        "maximum working platform height",
+        "platform height",
+        "total extendable height",
+        "total extendable length",
+        "total closed height",
+    )
+    for key in preferred:
+        if key in by_name:
+            return by_name[key]
+
+    for name, val in by_name.items():
+        if "height" in name:
+            return val
+    return ""
+
+
+def resolve_pi_item_description(item: dict[str, Any]) -> str:
+    """
+    Replace model height placeholders (e.g. 'ES-SSL-H*' or 'ES-FL-H') with the
+    item's actual height specification from the offer, if available.
+    """
+    desc = str(item.get("description") or "").strip()
+    if not desc:
+        return ""
+    height = _extract_item_height(item.get("specifications") or [])
+    if not height:
+        return desc
+    resolved = re.sub(r"(-)\s*H\*(?!\w)", lambda m: m.group(1) + height, desc)
+    if resolved == desc:
+        resolved = re.sub(r"(-)\s*H(?=\s|$)", lambda m: m.group(1) + height, desc)
+    return resolved
+
+
+def compute_pi_totals(offer: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, float]:
+    """
+    Compute Performa Invoice figures rounded to 2 dp per row, then round the
+    final invoice value up to the next whole rupee via compute_round_off(..., 'up').
+    """
+    subtotal = round(
+        sum(
+            float(
+                it.get("total_price")
+                if it.get("total_price") is not None
+                else int(it.get("quantity") or 1) * float(it.get("unit_price") or 0)
+            )
+            for it in items
+        ),
+        2,
+    )
+    packing_pct = float(offer.get("packing_charges_pct") or 0)
+    freight = round(float(offer.get("freight_charges") or 0), 2)
+    _gst = offer.get("gst_pct")
+    gst_pct = float(_gst if _gst is not None else 18)
+
+    packing_amt = round(subtotal * (packing_pct / 100.0), 2)
+    assessable = round(subtotal + packing_amt + freight, 2)
+    gst_amt = round(assessable * (gst_pct / 100.0), 2)
+    raw_total = round(assessable + gst_amt, 2)
+    round_off = compute_round_off(raw_total, "up")
+    grand_total = round(raw_total + round_off, 2)
+    return {
+        "subtotal": subtotal,
+        "packing_pct": packing_pct,
+        "packing_amt": packing_amt,
+        "freight": freight,
+        "assessable": assessable,
+        "gst_pct": gst_pct,
+        "gst_amt": gst_amt,
+        "raw_total": raw_total,
+        "round_off": round_off,
+        "grand_total": grand_total,
+    }
 
 
 class PDFGenerationService:
@@ -1080,16 +1173,15 @@ class PDFGenerationService:
             Paragraph(amt_hdr, tbl_hdr_st),
         ]]
 
-        subtotal = 0.0
         for idx, item in enumerate(items, 1):
             qty = int(item.get("quantity") or 1)
             up = float(item.get("unit_price") or 0)
             tp = float(item.get("total_price") if item.get("total_price") is not None else qty * up)
-            subtotal += tp
             unit_label = str(item.get("unit") or "No.").strip()
+            item_desc = resolve_pi_item_description(item)
             rows.append([
                 Paragraph(f"{idx:02d}", tbl_center_st),
-                Paragraph(escape(str(item.get("description") or "")), tbl_cell_st),
+                Paragraph(escape(item_desc), tbl_cell_st),
                 Paragraph(str(qty), tbl_center_st),
                 Paragraph(escape(unit_label), tbl_center_st),
                 Paragraph(_fmt_amt(up), tbl_right_st),
@@ -1098,15 +1190,16 @@ class PDFGenerationService:
 
         item_end_row = len(rows) - 1
 
-        packing_pct = float(offer.get("packing_charges_pct") or 0)
-        freight = float(offer.get("freight_charges") or 0)
-        _gst = offer.get("gst_pct")
-        gst_pct = float(_gst if _gst is not None else 18)
-
-        packing_amt = subtotal * (packing_pct / 100.0)
-        assessable = subtotal + packing_amt + freight
-        gst_amt = assessable * (gst_pct / 100.0)
-        grand_total = assessable + gst_amt
+        totals = compute_pi_totals(offer, items)
+        subtotal = totals["subtotal"]
+        packing_pct = totals["packing_pct"]
+        packing_amt = totals["packing_amt"]
+        freight = totals["freight"]
+        assessable = totals["assessable"]
+        gst_pct = totals["gst_pct"]
+        gst_amt = totals["gst_amt"]
+        round_off = totals["round_off"]
+        grand_total = totals["grand_total"]
 
         # Detect transportation terms from offer's terms_conditions
         tc_raw = str(offer.get("terms_conditions") or "")
@@ -1140,7 +1233,13 @@ class PDFGenerationService:
         else:
             gst_note = "Inclusive" if currency in ("INR", "RS", "RS.") else "Not Applicable"
             summary_rows_data.append(("GST", gst_note, False))
-        summary_rows_data.append(("TOTAL INVOICE VALUE", _fmt_amt(grand_total), True))
+
+        total_label = (
+            f"TOTAL INVOICE VALUE (Round Off: +{_fmt_amt(round_off)})"
+            if round_off > 0
+            else "TOTAL INVOICE VALUE"
+        )
+        summary_rows_data.append((total_label, _fmt_amt(grand_total), True))
 
         summary_start = len(rows)
         for lbl, val, is_total in summary_rows_data:

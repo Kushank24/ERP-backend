@@ -893,6 +893,354 @@ class PDFGenerationService:
         return buffer
 
     # ------------------------------------------------------------------
+    # Public: Proforma Invoice PDF  (E-Safe format)
+    # ------------------------------------------------------------------
+
+    def generate_proforma_invoice_pdf(
+        self, offer: dict[str, Any], pi_data: dict[str, Any]
+    ) -> io.BytesIO:
+        """Generate a Proforma Invoice PDF for an accepted offer."""
+        from datetime import date as _date, datetime as _dt
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+        from reportlab.lib.pagesizes import A4
+
+        def _fmt_dmy(raw: Any) -> str:
+            if not raw:
+                return ""
+            if hasattr(raw, "strftime"):
+                return raw.strftime("%d/%m/%Y")
+            if isinstance(raw, str):
+                s = raw.strip()[:10]
+                for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+                    try:
+                        return _dt.strptime(s, fmt).strftime("%d/%m/%Y")
+                    except ValueError:
+                        continue
+            return str(raw)
+
+        buffer = io.BytesIO()
+        pdf = SimpleDocTemplate(
+            buffer,
+            pagesize=A4,
+            leftMargin=0.5 * inch,
+            rightMargin=0.5 * inch,
+            topMargin=0.45 * inch,
+            bottomMargin=0.4 * inch,
+        )
+        elements: list = []
+        usable_w = pdf.width  # ~7.27 in on A4
+
+        body_st = ParagraphStyle(
+            "PIBody", fontSize=9.5, fontName="Helvetica", leading=12.5, spaceAfter=1
+        )
+        bold_st = ParagraphStyle(
+            "PIBold", fontSize=9.5, fontName="Helvetica-Bold", leading=12.5, spaceAfter=1
+        )
+        tbl_hdr_st = ParagraphStyle(
+            "PITblHdr", fontSize=9, fontName="Helvetica-Bold", alignment=TA_CENTER, leading=11
+        )
+        tbl_cell_st = ParagraphStyle(
+            "PITblCell", fontSize=9, fontName="Helvetica", alignment=TA_LEFT, leading=11
+        )
+        tbl_lbl_st = ParagraphStyle(
+            "PITblLbl", fontSize=9, fontName="Helvetica", alignment=TA_LEFT, leading=11
+        )
+        tbl_lbl_bold_st = ParagraphStyle(
+            "PITblLblB", fontSize=9, fontName="Helvetica-Bold", alignment=TA_LEFT, leading=11
+        )
+        tbl_right_st = ParagraphStyle(
+            "PITblR", fontSize=9, fontName="Helvetica", alignment=TA_RIGHT, leading=11
+        )
+        tbl_right_bold_st = ParagraphStyle(
+            "PITblRB", fontSize=9, fontName="Helvetica-Bold", alignment=TA_RIGHT, leading=11
+        )
+        tbl_center_st = ParagraphStyle(
+            "PITblC", fontSize=9, fontName="Helvetica", alignment=TA_CENTER, leading=11
+        )
+
+        # ── Letterhead: logo + company block ──────────────────────────────
+        resolved = os.path.realpath(self.logo_path)
+        company_info_html = (
+            "<font size=13><b>E-SAFE ENTERPRISES</b></font><br/>"
+            "G-176 Boranada Industrial Park, JODHPUR-342012 (RAJ.)<br/>"
+            "PHONE: +91291 2944321  MOBILE: +91 94133 24321<br/>"
+            "email: <u>esafe@esafe.co.in</u>  VISIT US: <u>www.esafe.co.in</u><br/>"
+            "<b>GSTN NO 08AACFE4028Q1Z5</b>"
+        )
+        ci_right_st = ParagraphStyle(
+            "PICompany", fontSize=9, fontName="Helvetica", alignment=TA_RIGHT, leading=12
+        )
+        if os.path.isfile(resolved):
+            logo_cell: Any = Image(resolved, width=1.8 * inch, height=0.75 * inch)
+            hdr_tbl = Table(
+                [[logo_cell, Paragraph(company_info_html, ci_right_st)]],
+                colWidths=[2.1 * inch, usable_w - 2.1 * inch],
+            )
+            hdr_tbl.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]))
+        else:
+            hdr_tbl = Table(
+                [[Paragraph(company_info_html, ci_right_st)]],
+                colWidths=[usable_w],
+            )
+            hdr_tbl.setStyle(TableStyle([
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ]))
+        elements.append(hdr_tbl)
+
+        rule_tbl = Table([[""]], colWidths=[usable_w])
+        rule_tbl.setStyle(TableStyle([
+            ("LINEABOVE", (0, 0), (-1, -1), 1.2, colors.black),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        elements.append(rule_tbl)
+        elements.append(Spacer(1, 10))
+
+        # ── PI Number & Date ──────────────────────────────────────────────
+        pi_number = str(pi_data.get("pi_number") or "").strip() or f"PI-{offer.get('id', '')}"
+        pi_date_str = _fmt_dmy(pi_data.get("pi_date") or _date.today())
+        meta_tbl = Table(
+            [[
+                Paragraph(f"<b>{escape(pi_number)}</b>", body_st),
+                Paragraph(f"<b>Dated: {escape(pi_date_str)}</b>", body_st),
+            ]],
+            colWidths=[2.6 * inch, usable_w - 2.6 * inch],
+        )
+        meta_tbl.setStyle(TableStyle([
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        elements.append(meta_tbl)
+        elements.append(Spacer(1, 8))
+
+        # ── Recipient ("To,") ─────────────────────────────────────────────
+        elements.append(Paragraph("To,", body_st))
+        cname = str(offer.get("company_name") or "").strip()
+        if cname:
+            elements.append(Paragraph(f"<b>{escape(cname)}</b>", body_st))
+        address = str(offer.get("company_address") or "")
+        for ln in [x.strip() for x in address.split("\n") if x.strip()]:
+            elements.append(Paragraph(escape(ln), body_st))
+        gstin = str(offer.get("company_gstin") or "").strip()
+        if gstin:
+            elements.append(Paragraph(f"GSTN No: {escape(gstin)}", body_st))
+        elements.append(Spacer(1, 8))
+
+        # ── Subject ───────────────────────────────────────────────────────
+        po_number = str(pi_data.get("po_number") or "").strip()
+        po_date_str = _fmt_dmy(pi_data.get("po_date"))
+        if po_number:
+            subj = f"<b>Subject: Performa Invoice as {escape(po_number)}</b>"
+            if po_date_str:
+                subj += f"&nbsp;&nbsp;&nbsp;<b>Dated {escape(po_date_str)}</b>"
+        else:
+            subj = "<b>Subject: Performa Invoice</b>"
+        elements.append(Paragraph(subj, body_st))
+        elements.append(Spacer(1, 8))
+
+        # ── Salutation & intro ────────────────────────────────────────────
+        elements.append(Paragraph("Dear Sir,", body_st))
+        elements.append(Paragraph(
+            "We thank you for showing confidence in E-SAFE range of Products and issuing valued Purchase order.",
+            body_st,
+        ))
+        elements.append(Paragraph(
+            "As required, please find attached herewith Performa Invoice for your kind reference and necessary action:",
+            body_st,
+        ))
+        elements.append(Spacer(1, 6))
+
+        # ── Currency formatting ───────────────────────────────────────────
+        currency = str(offer.get("currency") or "INR").upper()
+        _sym_map = {"INR": "", "RS": "", "RS.": "", "USD": "$", "$": "$", "EUR": "€", "€": "€"}
+        sym = _sym_map.get(currency, currency + " " if currency else "")
+
+        def _fmt_amt(val: float) -> str:
+            return f"{sym}{val:,.2f}"
+
+        # ── Items & Summary Table ─────────────────────────────────────────
+        items = offer.get("items") or []
+        rate_hdr = f"Rate / Unit{f' ({sym.strip()})' if sym else ''}"
+        amt_hdr = f"Total Amount{f' ({sym.strip()})' if sym else ''}"
+        rows: list = [[
+            Paragraph("S. No.", tbl_hdr_st),
+            Paragraph("Item", tbl_hdr_st),
+            Paragraph("Qty", tbl_hdr_st),
+            Paragraph("Unit", tbl_hdr_st),
+            Paragraph(rate_hdr, tbl_hdr_st),
+            Paragraph(amt_hdr, tbl_hdr_st),
+        ]]
+
+        subtotal = 0.0
+        for idx, item in enumerate(items, 1):
+            qty = int(item.get("quantity") or 1)
+            up = float(item.get("unit_price") or 0)
+            tp = float(item.get("total_price") if item.get("total_price") is not None else qty * up)
+            subtotal += tp
+            unit_label = str(item.get("unit") or "No.").strip()
+            rows.append([
+                Paragraph(f"{idx:02d}", tbl_center_st),
+                Paragraph(escape(str(item.get("description") or "")), tbl_cell_st),
+                Paragraph(str(qty), tbl_center_st),
+                Paragraph(escape(unit_label), tbl_center_st),
+                Paragraph(_fmt_amt(up), tbl_right_st),
+                Paragraph(_fmt_amt(tp), tbl_right_st),
+            ])
+
+        item_end_row = len(rows) - 1
+
+        packing_pct = float(offer.get("packing_charges_pct") or 0)
+        freight = float(offer.get("freight_charges") or 0)
+        _gst = offer.get("gst_pct")
+        gst_pct = float(_gst if _gst is not None else 18)
+
+        packing_amt = subtotal * (packing_pct / 100.0)
+        assessable = subtotal + packing_amt + freight
+        gst_amt = assessable * (gst_pct / 100.0)
+        grand_total = assessable + gst_amt
+
+        # Detect transportation terms from offer's terms_conditions
+        tc_raw = str(offer.get("terms_conditions") or "")
+        transport_paid_by_esafe = False
+        for tc_line in tc_raw.split("\n"):
+            if tc_line.lower().startswith("transportation:"):
+                if "e-safe" in tc_line.lower() or "esafe" in tc_line.lower():
+                    transport_paid_by_esafe = True
+                break
+
+        summary_rows_data: list[tuple[str, str, bool]] = [
+            ("TOTAL BASIC VALUE", _fmt_amt(subtotal), False),
+        ]
+        if packing_pct > 0:
+            summary_rows_data.append(
+                (f"ADD PACKING {packing_pct:g}% extra", _fmt_amt(packing_amt), False)
+            )
+        if freight > 0:
+            summary_rows_data.append(
+                ("ADD FREIGHT / TRANSPORTATION CHARGES", _fmt_amt(freight), False)
+            )
+        elif transport_paid_by_esafe:
+            summary_rows_data.append(("TRANSPORTATION", "Included", False))
+        else:
+            summary_rows_data.append(
+                ("ADD TRANSPORTATION EXTRA AT ACTUAL ON TO PAY BASIS", "Extra to Your Account", False)
+            )
+        summary_rows_data.append(("TOTAL ASSESSABLE VALUE", _fmt_amt(assessable), False))
+        if gst_pct > 0:
+            summary_rows_data.append((f"ADD GST @ {gst_pct:g}% EXTRA", _fmt_amt(gst_amt), False))
+        else:
+            gst_note = "Inclusive" if currency in ("INR", "RS", "RS.") else "Not Applicable"
+            summary_rows_data.append(("GST", gst_note, False))
+        summary_rows_data.append(("TOTAL INVOICE VALUE", _fmt_amt(grand_total), True))
+
+        summary_start = len(rows)
+        for lbl, val, is_total in summary_rows_data:
+            l_st = tbl_lbl_bold_st if is_total else tbl_lbl_st
+            r_st = tbl_right_bold_st if is_total else (
+                tbl_center_st if val in ("Extra to Your Account", "Included", "Inclusive", "Not Applicable") else tbl_right_st
+            )
+            rows.append([
+                Paragraph(escape(lbl), l_st),
+                "",
+                "",
+                "",
+                "",
+                Paragraph(escape(val), r_st),
+            ])
+
+        col_widths = [
+            0.50 * inch,
+            usable_w - (0.50 + 0.50 + 0.55 + 0.95 + 1.15) * inch,
+            0.50 * inch,
+            0.55 * inch,
+            0.95 * inch,
+            1.15 * inch,
+        ]
+        pi_tbl = Table(rows, colWidths=col_widths, repeatRows=1)
+        tbl_style: list = [
+            ("GRID", (0, 0), (-1, -1), 0.75, colors.black),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F2F4F7")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ]
+        if item_end_row >= 1:
+            tbl_style.append(("VALIGN", (0, 1), (-1, item_end_row), "TOP"))
+        for r in range(summary_start, len(rows)):
+            tbl_style.append(("SPAN", (0, r), (4, r)))
+        tbl_style.append(("BACKGROUND", (0, len(rows) - 1), (-1, len(rows) - 1), colors.HexColor("#F2F4F7")))
+
+        pi_tbl.setStyle(TableStyle(tbl_style))
+        elements.append(pi_tbl)
+        elements.append(Spacer(1, 8))
+
+        # ── Important Note & Bank Details ─────────────────────────────────
+        elements.append(Paragraph("<u><b>Important Note:</b></u>", body_st))
+        payment_terms = str(pi_data.get("payment_terms") or "").strip()
+        if payment_terms:
+            elements.append(Paragraph(f"&nbsp;&nbsp;&nbsp;&nbsp;<b>{escape(payment_terms)}</b>", body_st))
+
+        note_idx = 1
+        dispatch_str = _fmt_dmy(pi_data.get("dispatch_date"))
+        if dispatch_str:
+            elements.append(
+                Paragraph(
+                    f"&nbsp;&nbsp;&nbsp;{note_idx}.&nbsp;&nbsp;<b><u>Dispatch Date from Jodhpur: {escape(dispatch_str)}</u></b>",
+                    body_st,
+                )
+            )
+            note_idx += 1
+
+        elements.append(Paragraph(f"&nbsp;&nbsp;&nbsp;{note_idx}.&nbsp;&nbsp;Our Bank Details:", body_st))
+        bank_lines = [
+            "a.&nbsp;&nbsp;NAME: <b>HDFC Bank Ltd Plot No 106 Balaji Nagar Basni Silawantan Boranada Jodhpur RAJASTHAN - 342012</b>",
+            "b.&nbsp;&nbsp;CURRENT ACCOUNT NO.: <b>99999413324321</b>",
+            "c.&nbsp;&nbsp;NEFT/RTGS IFSC CODE: <b>HDFC0003652</b>",
+            "d.&nbsp;&nbsp;MICR CODE: <b>342240101</b>",
+            "e.&nbsp;&nbsp;Payment Intimation email: <u>esafe@esafe.co.in</u> &nbsp;Mobile: <b>9413324321</b>",
+        ]
+        bank_st = ParagraphStyle(
+            "PIBank", fontSize=9, fontName="Helvetica", leftIndent=28, leading=12, spaceAfter=1
+        )
+        for bl in bank_lines:
+            elements.append(Paragraph(bl, bank_st))
+
+        elements.append(Spacer(1, 10))
+
+        # ── Closing & Signatory ───────────────────────────────────────────
+        elements.append(Paragraph("<b>Thanking You</b>", body_st))
+        elements.append(Paragraph("<b>For E-Safe Enterprises</b>", body_st))
+        elements.append(Spacer(1, 28))
+        elements.append(Paragraph("<b>(Authorized Signatory)</b>", body_st))
+
+        elements.append(Spacer(1, 16))
+        footer_st = ParagraphStyle(
+            "PIFooter", fontSize=8.5, fontName="Helvetica", alignment=TA_CENTER, leading=11, textColor=colors.HexColor("#333333")
+        )
+        elements.append(Paragraph(
+            "<b>- MANUFACTURER -</b><br/>"
+            "FIBRE GLASS LADDERS - ELECTRICAL OPERATING &amp; DISCHARGE RODS –<br/>"
+            "FIBRE GLASS SCAFFOLD, PLASTIC INJECTION MOULDED PRODUCTS",
+            footer_st,
+        ))
+
+        pdf.build(elements)
+        buffer.seek(0)
+        logger.info("Generated Proforma Invoice PDF: %s (offer %s)", pi_number, offer.get("offer_number"))
+        return buffer
+
+    # ------------------------------------------------------------------
     # Public: BOQ PDF
     # ------------------------------------------------------------------
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import re
+from collections import OrderedDict
 from datetime import date
 from typing import Optional
 
@@ -259,23 +260,61 @@ def month_grid(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _apply_marks(db: Session, marks: list[MarkBody]) -> dict:
+    """Apply a batch of attendance marks in two statements.
+
+    This used to issue one DELETE or UPSERT per mark, a DB round trip each
+    (~300 ms to the Supabase pooler) — marking a month for a team of 50 meant
+    ~1500 round trips. The per-mark counts are unchanged, and a day marked more
+    than once in the same request still resolves to its last value, which is
+    also what the per-row upsert would reject if sent as one statement.
+    """
     written = cleared = 0
+    final: "OrderedDict[tuple, Optional[str]]" = OrderedDict()
+
     for m in marks:
         status = _validate_status(m.status)
         if status is None:
-            db.execute(text("""
-                DELETE FROM attendance
-                WHERE employee_id = :eid AND attendance_date = :dt
-            """), {"eid": m.employee_id, "dt": m.attendance_date})
             cleared += 1
-            continue
-        db.execute(text("""
-            INSERT INTO attendance (employee_id, attendance_date, status)
-            VALUES (:eid, :dt, :status)
-            ON CONFLICT (employee_id, attendance_date)
-            DO UPDATE SET status = EXCLUDED.status, updated_at = now()
-        """), {"eid": m.employee_id, "dt": m.attendance_date, "status": status})
-        written += 1
+        else:
+            written += 1
+        # Last mark for a given employee/date wins, as it did when each mark
+        # was applied in turn.
+        final[(m.employee_id, m.attendance_date)] = status
+
+    to_clear = [k for k, v in final.items() if v is None]
+    to_write = [(k[0], k[1], v) for k, v in final.items() if v is not None]
+
+    if to_clear:
+        db.execute(
+            text(
+                """
+                DELETE FROM attendance a
+                USING unnest(CAST(:eids AS bigint[]), CAST(:dts AS date[])) AS t(eid, dt)
+                WHERE a.employee_id = t.eid AND a.attendance_date = t.dt
+                """
+            ),
+            {"eids": [e for e, _ in to_clear], "dts": [d for _, d in to_clear]},
+        )
+
+    if to_write:
+        db.execute(
+            text(
+                """
+                INSERT INTO attendance (employee_id, attendance_date, status)
+                SELECT eid, dt, status
+                FROM unnest(CAST(:eids AS bigint[]), CAST(:dts AS date[]),
+                            CAST(:statuses AS text[])) AS t(eid, dt, status)
+                ON CONFLICT (employee_id, attendance_date)
+                DO UPDATE SET status = EXCLUDED.status, updated_at = now()
+                """
+            ),
+            {
+                "eids": [e for e, _, _ in to_write],
+                "dts": [d for _, d, _ in to_write],
+                "statuses": [s for _, _, s in to_write],
+            },
+        )
+
     db.commit()
     cache_bust("attendance")
     return {"marked": written, "cleared": cleared}

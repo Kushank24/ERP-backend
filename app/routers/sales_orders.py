@@ -723,55 +723,109 @@ def create_so(
     ).first()
     so_id = row[0]
 
+    # Stock allocation used to run per line — a lookup, one or more updates and
+    # an insert each, a DB round trip apiece (~300 ms to the Supabase pooler).
+    # Every row this order can touch is now locked in a single statement,
+    # allocated in memory, then written back in two.
+    explicit_ids = [int(ld["finished_good_id"]) for _, ld in line_totals if ld.get("finished_good_id")]
+    wanted_names = [ld["product_name"].strip() for _, ld in line_totals if not ld.get("finished_good_id")]
+
+    fg_rows = db.execute(
+        text(
+            """
+            SELECT id, product_name, quantity_in_stock, completion_date
+            FROM finished_goods
+            WHERE id = ANY(:ids)
+               OR (product_name = ANY(:names) AND quantity_in_stock > 0)
+            ORDER BY id
+            FOR UPDATE
+            """
+        ),
+        {"ids": explicit_ids, "names": wanted_names},
+    ).mappings().all()
+
+    fg_by_id = {int(r["id"]): r for r in fg_rows}
+    # Live stock per row, drawn down as the lines are allocated. Re-reading per
+    # line is what made this slow; the running total is the same number the old
+    # per-line SELECT would have returned.
+    stock = {int(r["id"]): float(r["quantity_in_stock"]) for r in fg_rows}
+
+    # FIFO candidates per product name, oldest batch first. Ties break on id so
+    # the allocation is reproducible (the old ORDER BY completion_date alone
+    # left same-day batches in whatever order the planner returned).
+    fifo_by_name: dict[str, list[int]] = {}
+    for r in sorted(fg_rows, key=lambda r: (r["completion_date"], int(r["id"]))):
+        if float(r["quantity_in_stock"]) > 0:
+            fifo_by_name.setdefault(r["product_name"], []).append(int(r["id"]))
+
+    deducted: dict[int, float] = {}
+    item_rows: list[dict] = []
+
     for tp, ld in line_totals:
         qty_needed = float(ld["quantity_sold"])
         fgid = ld.get("finished_good_id")
 
         if fgid:
-            fg = db.execute(
-                text("SELECT id, product_name, quantity_in_stock FROM finished_goods WHERE id = :id FOR UPDATE"),
-                {"id": fgid},
-            ).mappings().first()
+            fgid = int(fgid)
+            fg = fg_by_id.get(fgid)
             if not fg:
                 raise HTTPException(400, f"Finished good id {fgid} not found")
-            if float(fg["quantity_in_stock"]) < qty_needed:
+            if stock[fgid] < qty_needed:
                 raise HTTPException(
                     400,
-                    f"Insufficient stock for '{fg['product_name']}': available {float(fg['quantity_in_stock'])}, required {qty_needed}",
+                    f"Insufficient stock for '{fg['product_name']}': available {stock[fgid]}, required {qty_needed}",
                 )
-            db.execute(
-                text("UPDATE finished_goods SET quantity_in_stock = quantity_in_stock - :qty WHERE id = :id"),
-                {"qty": qty_needed, "id": fgid},
-            )
-            touched_fg_ids.add(int(fgid))
+            stock[fgid] -= qty_needed
+            deducted[fgid] = deducted.get(fgid, 0.0) + qty_needed
+            touched_fg_ids.add(fgid)
         else:
             pname = ld["product_name"].strip()
-            fg_rows = db.execute(
-                text(
-                    "SELECT id, quantity_in_stock FROM finished_goods "
-                    "WHERE product_name = :pname AND quantity_in_stock > 0 "
-                    "ORDER BY completion_date ASC FOR UPDATE"
-                ),
-                {"pname": pname},
-            ).mappings().all()
-            available = sum(float(r["quantity_in_stock"]) for r in fg_rows)
+            candidates = fifo_by_name.get(pname, [])
+            available = sum(stock[i] for i in candidates)
             if available < qty_needed:
                 raise HTTPException(
                     400,
                     f"Insufficient stock for '{pname}': available {available}, required {qty_needed}",
                 )
             rem = qty_needed
-            for fg in fg_rows:
+            for i in candidates:
                 if rem <= 0:
                     break
-                deduct = min(rem, float(fg["quantity_in_stock"]))
-                db.execute(
-                    text("UPDATE finished_goods SET quantity_in_stock = quantity_in_stock - :d WHERE id = :id"),
-                    {"d": deduct, "id": fg["id"]},
-                )
-                touched_fg_ids.add(int(fg["id"]))
+                deduct = min(rem, stock[i])
+                if deduct <= 0:
+                    continue  # already drained by an earlier line of this order
+                stock[i] -= deduct
+                deducted[i] = deducted.get(i, 0.0) + deduct
+                touched_fg_ids.add(i)
                 rem -= deduct
 
+        item_rows.append(
+            {
+                "fgid": fgid,
+                "pn": ld["product_name"].strip(),
+                "pc": ld.get("product_code"),
+                "qty": qty_needed,
+                "up": float(ld["unit_price"]),
+                "tp": tp,
+                "notes": ld.get("notes"),
+            }
+        )
+
+    if deducted:
+        db.execute(
+            text(
+                """
+                UPDATE finished_goods f
+                SET quantity_in_stock = f.quantity_in_stock - d.qty
+                FROM unnest(CAST(:ids AS bigint[]), CAST(:qtys AS double precision[]))
+                     AS d(id, qty)
+                WHERE f.id = d.id
+                """
+            ),
+            {"ids": list(deducted.keys()), "qtys": list(deducted.values())},
+        )
+
+    if item_rows:
         db.execute(
             text(
                 """
@@ -779,18 +833,23 @@ def create_so(
                   sales_order_id, finished_good_id, product_name, product_code,
                   quantity_sold, unit_price, total_price, notes, dispatched_qty
                 )
-                VALUES (:sid, :fgid, :pn, :pc, :qty, :up, :tp, :notes, :qty)
+                SELECT :sid, fgid, pn, pc, qty, up, tp, notes, qty
+                FROM unnest(
+                    CAST(:fgids AS bigint[]), CAST(:pns AS text[]), CAST(:pcs AS text[]),
+                    CAST(:qtys AS double precision[]), CAST(:ups AS double precision[]),
+                    CAST(:tps AS double precision[]), CAST(:notes AS text[])
+                ) AS t(fgid, pn, pc, qty, up, tp, notes)
                 """
             ),
             {
                 "sid": so_id,
-                "fgid": fgid,
-                "pn": ld["product_name"].strip(),
-                "pc": ld.get("product_code"),
-                "qty": qty_needed,
-                "up": ld["unit_price"],
-                "tp": tp,
-                "notes": ld.get("notes"),
+                "fgids": [r["fgid"] for r in item_rows],
+                "pns": [r["pn"] for r in item_rows],
+                "pcs": [r["pc"] for r in item_rows],
+                "qtys": [r["qty"] for r in item_rows],
+                "ups": [r["up"] for r in item_rows],
+                "tps": [r["tp"] for r in item_rows],
+                "notes": [r["notes"] for r in item_rows],
             },
         )
 
@@ -852,13 +911,11 @@ def update_so(
                 f"Cannot remove a line that has already been dispatched (line id {lid}).",
             )
 
-    # Delete safe-to-remove lines
-    for lid in current_lines:
-        if lid not in incoming_ids:
-            db.execute(text("DELETE FROM sales_order_items WHERE id = :id"), {"id": lid})
-
+    # Validate before writing, so the first offending line still decides the 400
+    # and a rejected edit leaves the existing lines untouched.
+    to_update = []
+    to_insert = []
     for line in body.lines:
-        tp = float(line.quantity_sold) * float(line.unit_price)
         if line.id and line.id in current_lines:
             dispatched = float(current_lines[line.id]["dispatched_qty"] or 0)
             if line.quantity_sold < dispatched:
@@ -866,26 +923,71 @@ def update_so(
                     400,
                     f"Quantity for '{line.product_name}' cannot be less than already dispatched ({dispatched}).",
                 )
-            db.execute(
-                text(
-                    "UPDATE sales_order_items SET product_name=:pn, product_code=:pc, "
-                    "quantity_sold=:qty, unit_price=:up, total_price=:tp, notes=:notes "
-                    "WHERE id=:lid"
-                ),
-                {"pn": line.product_name, "pc": line.product_code, "qty": line.quantity_sold,
-                 "up": line.unit_price, "tp": tp, "notes": line.notes, "lid": line.id},
-            )
+            to_update.append(line)
         else:
-            db.execute(
-                text(
-                    "INSERT INTO sales_order_items "
-                    "(sales_order_id, finished_good_id, product_name, product_code, quantity_sold, unit_price, total_price, notes) "
-                    "VALUES (:sid, :fgid, :pn, :pc, :qty, :up, :tp, :notes)"
-                ),
-                {"sid": so_id, "fgid": line.finished_good_id, "pn": line.product_name,
-                 "pc": line.product_code, "qty": line.quantity_sold, "up": line.unit_price,
-                 "tp": tp, "notes": line.notes},
-            )
+            to_insert.append(line)
+
+    # A malformed request can repeat a line id; keep the last one so the batched
+    # UPDATE matches each row against exactly one source row.
+    to_update = list({l.id: l for l in to_update}.values())
+
+    # Delete safe-to-remove lines
+    removed = [lid for lid in current_lines if lid not in incoming_ids]
+    if removed:
+        db.execute(text("DELETE FROM sales_order_items WHERE id = ANY(:ids)"), {"ids": removed})
+
+    # One round trip per line used to make editing a long order slow; each of
+    # these writes the whole batch in a single statement.
+    if to_update:
+        db.execute(
+            text(
+                """
+                UPDATE sales_order_items s
+                SET product_name = u.pn, product_code = u.pc, quantity_sold = u.qty,
+                    unit_price = u.up, total_price = u.tp, notes = u.notes
+                FROM unnest(CAST(:lids AS bigint[]), CAST(:pns AS text[]), CAST(:pcs AS text[]),
+                            CAST(:qtys AS double precision[]), CAST(:ups AS double precision[]),
+                            CAST(:tps AS double precision[]), CAST(:notes AS text[]))
+                     AS u(lid, pn, pc, qty, up, tp, notes)
+                WHERE s.id = u.lid
+                """
+            ),
+            {
+                "lids": [l.id for l in to_update],
+                "pns": [l.product_name for l in to_update],
+                "pcs": [l.product_code for l in to_update],
+                "qtys": [float(l.quantity_sold) for l in to_update],
+                "ups": [float(l.unit_price) for l in to_update],
+                "tps": [float(l.quantity_sold) * float(l.unit_price) for l in to_update],
+                "notes": [l.notes for l in to_update],
+            },
+        )
+
+    if to_insert:
+        db.execute(
+            text(
+                """
+                INSERT INTO sales_order_items
+                    (sales_order_id, finished_good_id, product_name, product_code,
+                     quantity_sold, unit_price, total_price, notes)
+                SELECT :sid, fgid, pn, pc, qty, up, tp, notes
+                FROM unnest(CAST(:fgids AS bigint[]), CAST(:pns AS text[]), CAST(:pcs AS text[]),
+                            CAST(:qtys AS double precision[]), CAST(:ups AS double precision[]),
+                            CAST(:tps AS double precision[]), CAST(:notes AS text[]))
+                     AS t(fgid, pn, pc, qty, up, tp, notes)
+                """
+            ),
+            {
+                "sid": so_id,
+                "fgids": [l.finished_good_id for l in to_insert],
+                "pns": [l.product_name for l in to_insert],
+                "pcs": [l.product_code for l in to_insert],
+                "qtys": [float(l.quantity_sold) for l in to_insert],
+                "ups": [float(l.unit_price) for l in to_insert],
+                "tps": [float(l.quantity_sold) * float(l.unit_price) for l in to_insert],
+                "notes": [l.notes for l in to_insert],
+            },
+        )
 
     db.execute(
         text(
@@ -1065,59 +1167,81 @@ def dispatch_so(so_id: int, body: DispatchCreate, db: Session = Depends(get_db),
         ).mappings().all()
     }
 
-    for item in body.items:
-        if item.dispatch_qty <= 0:
-            continue
+    active = [i for i in body.items if i.dispatch_qty > 0]
+
+    # Every finished-goods row this dispatch can touch, locked in one statement
+    # instead of one lookup (and one update) per item. The checks below still
+    # run in item order, so the same input still fails on the same item.
+    explicit_ids = [
+        int(lines[i.line_id]["finished_good_id"])
+        for i in active
+        if i.line_id in lines and lines[i.line_id]["finished_good_id"]
+    ]
+    wanted_names = [
+        lines[i.line_id]["product_name"].strip()
+        for i in active
+        if i.line_id in lines and not lines[i.line_id]["finished_good_id"]
+    ]
+
+    fg_rows = db.execute(
+        text(
+            """
+            SELECT id, product_name, quantity_in_stock, completion_date
+            FROM finished_goods
+            WHERE id = ANY(:ids)
+               OR (product_name = ANY(:names) AND quantity_in_stock > 0)
+            ORDER BY id
+            FOR UPDATE
+            """
+        ),
+        {"ids": explicit_ids, "names": wanted_names},
+    ).mappings().all() if active else []
+
+    fg_by_id = {int(r["id"]): r for r in fg_rows}
+    stock = {int(r["id"]): float(r["quantity_in_stock"]) for r in fg_rows}
+    fifo_by_name: dict[str, list[int]] = {}
+    for r in sorted(fg_rows, key=lambda r: (r["completion_date"], int(r["id"]))):
+        if float(r["quantity_in_stock"]) > 0:
+            fifo_by_name.setdefault(r["product_name"], []).append(int(r["id"]))
+
+    dispatched_add: dict[int, float] = {}
+    deducted: dict[int, float] = {}
+
+    for item in active:
         line = lines.get(item.line_id)
         if not line:
             raise HTTPException(400, f"Line {item.line_id} invalid")
-        
+
         needed = line["quantity_sold"] - line["dispatched_qty"]
         if item.dispatch_qty > needed:
             raise HTTPException(400, f"Cannot dispatch {item.dispatch_qty} for {line['product_name']}, max {needed}")
 
-        db.execute(
-            text("UPDATE sales_order_items SET dispatched_qty = dispatched_qty + :qty WHERE id = :lid"),
-            {"qty": item.dispatch_qty, "lid": item.line_id}
-        )
+        dispatched_add[item.line_id] = dispatched_add.get(item.line_id, 0.0) + float(item.dispatch_qty)
 
         # Deduct from Finished Goods. Every branch checks sufficiency first —
         # without it a dispatch drove quantity_in_stock negative silently.
         qty_needed = float(item.dispatch_qty)
         if line["finished_good_id"]:
-            fg = db.execute(
-                text(
-                    "SELECT id, product_name, quantity_in_stock FROM finished_goods "
-                    "WHERE id = :id FOR UPDATE"
-                ),
-                {"id": line["finished_good_id"]},
-            ).mappings().first()
+            fgid = int(line["finished_good_id"])
+            fg = fg_by_id.get(fgid)
             if not fg:
                 raise HTTPException(
                     400,
                     f"Finished good for '{line['product_name']}' no longer exists in stock.",
                 )
-            if float(fg["quantity_in_stock"]) < qty_needed:
+            if stock[fgid] < qty_needed:
                 raise HTTPException(
                     400,
                     f"Insufficient stock for '{fg['product_name']}': "
-                    f"available {float(fg['quantity_in_stock'])}, required {qty_needed}",
+                    f"available {stock[fgid]}, required {qty_needed}",
                 )
-            db.execute(
-                text("UPDATE finished_goods SET quantity_in_stock = quantity_in_stock - :qty WHERE id = :id"),
-                {"qty": qty_needed, "id": line["finished_good_id"]}
-            )
+            stock[fgid] -= qty_needed
+            deducted[fgid] = deducted.get(fgid, 0.0) + qty_needed
         else:
             pname = line["product_name"].strip()
             # FIFO deduction
-            fg_rows = db.execute(
-                text(
-                    "SELECT id, quantity_in_stock FROM finished_goods WHERE product_name = :pname AND quantity_in_stock > 0 ORDER BY completion_date ASC FOR UPDATE"
-                ),
-                {"pname": pname}
-            ).mappings().all()
-
-            available = sum(float(r["quantity_in_stock"]) for r in fg_rows)
+            candidates = fifo_by_name.get(pname, [])
+            available = sum(stock[i] for i in candidates)
             if available < qty_needed:
                 raise HTTPException(
                     400,
@@ -1126,15 +1250,43 @@ def dispatch_so(so_id: int, body: DispatchCreate, db: Session = Depends(get_db),
                 )
 
             rem = qty_needed
-            for fg in fg_rows:
+            for i in candidates:
                 if rem <= 0:
                     break
-                deduct = min(rem, float(fg["quantity_in_stock"]))
-                db.execute(
-                    text("UPDATE finished_goods SET quantity_in_stock = quantity_in_stock - :d WHERE id = :id"),
-                    {"d": deduct, "id": fg["id"]}
-                )
+                deduct = min(rem, stock[i])
+                if deduct <= 0:
+                    continue  # drained by an earlier item of this dispatch
+                stock[i] -= deduct
+                deducted[i] = deducted.get(i, 0.0) + deduct
                 rem -= deduct
+
+    if dispatched_add:
+        db.execute(
+            text(
+                """
+                UPDATE sales_order_items s
+                SET dispatched_qty = s.dispatched_qty + a.qty
+                FROM unnest(CAST(:lids AS bigint[]), CAST(:qtys AS double precision[]))
+                     AS a(lid, qty)
+                WHERE s.id = a.lid
+                """
+            ),
+            {"lids": list(dispatched_add.keys()), "qtys": list(dispatched_add.values())},
+        )
+
+    if deducted:
+        db.execute(
+            text(
+                """
+                UPDATE finished_goods f
+                SET quantity_in_stock = f.quantity_in_stock - d.qty
+                FROM unnest(CAST(:ids AS bigint[]), CAST(:qtys AS double precision[]))
+                     AS d(id, qty)
+                WHERE f.id = d.id
+                """
+            ),
+            {"ids": list(deducted.keys()), "qtys": list(deducted.values())},
+        )
 
     # Update SO status
     lines_after = db.execute(

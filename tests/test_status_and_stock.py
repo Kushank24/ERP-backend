@@ -195,7 +195,11 @@ def test_completion_skips_products_already_issued_in_full():
 def test_completion_guard_is_present_in_source():
     body = _body(WO_SRC, "patch_status")
     assert 'remaining_qty' in body
-    assert "continue  # already issued to finished goods in full" in body
+    # Only the outstanding quantity may be produced on completion. The guard is
+    # the epsilon comparison that drops lines already issued in full; it is a
+    # filter on the products collected for finished goods, not a `continue`.
+    assert 'float(p["remaining_qty"]) > 1e-9' in body
+    assert "already issued" in body
 
 
 # ---------------------------------------------------------------------------
@@ -297,8 +301,16 @@ def test_goods_receipt_keeps_the_raw_quantity_and_warns():
 
 
 def test_goods_receipt_helper_is_used_by_both_receive_paths():
-    """status->4 auto-receive and POST /receive must behave identically."""
-    assert PO_SRC.count("_receipt_qty(") == 3  # definition + two call sites
+    """status->4 auto-receive and POST /receive must behave identically.
+
+    Asserted per path rather than by a total call count: the status->4 path
+    resolves materials in one batched query and converts in two branches (a row
+    already in inventory, and one an earlier line of the same PO created), so
+    the number of call sites is an implementation detail. What must hold is
+    that neither path converts a received quantity by hand.
+    """
+    for func in ("patch_po_status", "receive_po_items"):
+        assert "_receipt_qty(" in _body(PO_SRC, func), f"{func} must use the shared helper"
 
 
 def test_reopening_a_completed_work_order_is_refused():

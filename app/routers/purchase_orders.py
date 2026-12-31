@@ -355,23 +355,27 @@ def create_po(
     ).first()
     po_id = row[0]
 
-    for line in body.lines:
+    if body.lines:
+        # One insert for the whole order rather than a round trip per line.
         db.execute(
             text(
                 """
                 INSERT INTO purchase_order_lines (
                   purchase_order_id, material_name, length_weight_nos, per_unit_cost, unit, comment
                 )
-                VALUES (:pid, :mn, :lwn, :cost, :unit, :comment)
+                SELECT :pid, mn, lwn, cost, unit, comment
+                FROM unnest(CAST(:mns AS text[]), CAST(:lwns AS double precision[]),
+                            CAST(:costs AS double precision[]), CAST(:units AS text[]),
+                            CAST(:comments AS text[])) AS t(mn, lwn, cost, unit, comment)
                 """
             ),
             {
                 "pid": po_id,
-                "mn": line.material_name.strip(),
-                "lwn": line.length_weight_nos,
-                "cost": line.per_unit_cost,
-                "unit": line.unit,
-                "comment": line.comment,
+                "mns": [l.material_name.strip() for l in body.lines],
+                "lwns": [float(l.length_weight_nos) for l in body.lines],
+                "costs": [float(l.per_unit_cost) for l in body.lines],
+                "units": [l.unit for l in body.lines],
+                "comments": [l.comment for l in body.lines],
             },
         )
 
@@ -415,41 +419,79 @@ def update_po(
     # Update supplier
     sid = _supplier_id(db, body.supplier_name, body.supplier_location, body.supplier_contact, body.supplier_gstin)
 
-    # Delete removed lines (only safe ones — guarded above)
-    for lid in current_lines:
-        if lid not in incoming_ids:
-            db.execute(text("DELETE FROM purchase_order_lines WHERE id = :id"), {"id": lid})
-
-    # Update / insert lines. The total is not accumulated here — _recompute_total
-    # reads it back from the table below, so there is one definition of it.
+    # Validate before writing anything, so the first offending line still
+    # decides the 400 and a rejected edit leaves the lines untouched.
+    to_update = []
+    to_insert = []
     for line in body.lines:
         if line.id and line.id in current_lines:
-            # Validate: new qty must cover already-delivered qty
             delivered = float(current_lines[line.id]["delivered_qty"] or 0)
             if line.length_weight_nos < delivered:
                 raise HTTPException(
                     400,
                     f"Quantity for '{line.material_name}' cannot be less than already delivered ({delivered}).",
                 )
-            db.execute(
-                text(
-                    "UPDATE purchase_order_lines "
-                    "SET material_name=:mn, length_weight_nos=:lwn, per_unit_cost=:cost, unit=:unit, comment=:comment "
-                    "WHERE id=:lid"
-                ),
-                {"mn": line.material_name, "lwn": line.length_weight_nos,
-                 "cost": line.per_unit_cost, "unit": line.unit, "comment": line.comment, "lid": line.id},
-            )
+            to_update.append(line)
         else:
-            db.execute(
-                text(
-                    "INSERT INTO purchase_order_lines "
-                    "(purchase_order_id, material_name, length_weight_nos, per_unit_cost, unit, comment) "
-                    "VALUES (:pid, :mn, :lwn, :cost, :unit, :comment)"
-                ),
-                {"pid": po_id, "mn": line.material_name, "lwn": line.length_weight_nos,
-                 "cost": line.per_unit_cost, "unit": line.unit, "comment": line.comment},
-            )
+            to_insert.append(line)
+
+    # A malformed request can repeat a line id; keep the last one so the batched
+    # UPDATE matches each row against exactly one source row.
+    to_update = list({l.id: l for l in to_update}.values())
+
+    # Delete removed lines (only safe ones — guarded above)
+    removed = [lid for lid in current_lines if lid not in incoming_ids]
+    if removed:
+        db.execute(text("DELETE FROM purchase_order_lines WHERE id = ANY(:ids)"), {"ids": removed})
+
+    # Update / insert lines. The total is not accumulated here — _recompute_total
+    # reads it back from the table below, so there is one definition of it.
+    # One round trip each used to mean a 30-line PO edit cost ~30 round trips.
+    if to_update:
+        db.execute(
+            text(
+                """
+                UPDATE purchase_order_lines p
+                SET material_name = u.mn, length_weight_nos = u.lwn,
+                    per_unit_cost = u.cost, unit = u.unit, comment = u.comment
+                FROM unnest(CAST(:lids AS bigint[]), CAST(:mns AS text[]),
+                            CAST(:lwns AS double precision[]), CAST(:costs AS double precision[]),
+                            CAST(:units AS text[]), CAST(:comments AS text[]))
+                     AS u(lid, mn, lwn, cost, unit, comment)
+                WHERE p.id = u.lid
+                """
+            ),
+            {
+                "lids": [l.id for l in to_update],
+                "mns": [l.material_name for l in to_update],
+                "lwns": [float(l.length_weight_nos) for l in to_update],
+                "costs": [float(l.per_unit_cost) for l in to_update],
+                "units": [l.unit for l in to_update],
+                "comments": [l.comment for l in to_update],
+            },
+        )
+
+    if to_insert:
+        db.execute(
+            text(
+                """
+                INSERT INTO purchase_order_lines
+                    (purchase_order_id, material_name, length_weight_nos, per_unit_cost, unit, comment)
+                SELECT :pid, mn, lwn, cost, unit, comment
+                FROM unnest(CAST(:mns AS text[]), CAST(:lwns AS double precision[]),
+                            CAST(:costs AS double precision[]), CAST(:units AS text[]),
+                            CAST(:comments AS text[])) AS t(mn, lwn, cost, unit, comment)
+                """
+            ),
+            {
+                "pid": po_id,
+                "mns": [l.material_name for l in to_insert],
+                "lwns": [float(l.length_weight_nos) for l in to_insert],
+                "costs": [float(l.per_unit_cost) for l in to_insert],
+                "units": [l.unit for l in to_insert],
+                "comments": [l.comment for l in to_insert],
+            },
+        )
 
     db.execute(
         text(
@@ -498,40 +540,124 @@ def patch_po_status(
             {"id": po_id}
         ).mappings().all()
 
-        for line in po_lines:
-            mat_name = line["material_name"].strip()
-            total_qty = float(line["length_weight_nos"])
-            del_qty = float(line["delivered_qty"] or 0)
-            pending_qty = total_qty - del_qty
+        pending_lines = [
+            l for l in po_lines
+            if float(l["length_weight_nos"]) - float(l["delivered_qty"] or 0) > 0
+        ]
 
-            if pending_qty > 0:
-                po_unit = (line["unit"] or "").strip()
-                # Look up existing material unit to apply conversion if needed
-                existing_mat = db.execute(
-                    text("SELECT id, unit FROM materials WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1"),
-                    {"name": mat_name}
-                ).mappings().first()
-                if existing_mat:
-                    inv_unit = (existing_mat["unit"] or "").strip()
-                    add_qty = _receipt_qty(pending_qty, po_unit, inv_unit, mat_name, unit_warnings)
-                    db.execute(
-                        text(
-                            "UPDATE materials SET length_weight_nos = length_weight_nos + :qty, "
-                            "per_unit_cost = :cost, updated_at = now() "
-                            "WHERE id = :mid"
-                        ),
-                        {"qty": add_qty, "cost": float(line["per_unit_cost"]), "mid": existing_mat["id"]}
+        # The per-line material lookup and the two writes behind it each cost a
+        # DB round trip (~300 ms to the Supabase pooler), so receiving a 30-line
+        # PO took ~30 s. Materials are now resolved in one query and the receipt
+        # is written back in three, with the per-line arithmetic unchanged.
+        existing_by_name: dict = {}
+        if pending_lines:
+            names = sorted({l["material_name"].strip().lower() for l in pending_lines})
+            for m in db.execute(
+                text(
+                    """
+                    SELECT id, unit, LOWER(TRIM(name)) AS norm
+                    FROM materials
+                    WHERE id IN (
+                        SELECT MIN(id) FROM materials
+                        WHERE LOWER(TRIM(name)) = ANY(:names)
+                        GROUP BY LOWER(TRIM(name))
                     )
-                else:
-                    db.execute(
-                        text("INSERT INTO materials (name, length_weight_nos, unit, per_unit_cost) VALUES (:name, :qty, :unit, :cost)"),
-                        {"name": mat_name, "qty": pending_qty, "unit": po_unit or "", "cost": float(line["per_unit_cost"])}
-                    )
-                # Mark as fully delivered in lines
-                db.execute(
-                    text("UPDATE purchase_order_lines SET delivered_qty = :qty WHERE id = :line_id"),
-                    {"qty": total_qty, "line_id": line["id"]}
-                )
+                    """
+                ),
+                {"names": names},
+            ).mappings():
+                existing_by_name[m["norm"]] = m
+
+        stock_add: dict = {}   # existing material id -> {qty, cost}
+        created: dict = {}     # normalised name -> row to insert
+        delivered: list = []   # (line id, qty) to mark fully delivered
+
+        for line in pending_lines:
+            mat_name = line["material_name"].strip()
+            norm = mat_name.lower()
+            total_qty = float(line["length_weight_nos"])
+            pending_qty = total_qty - float(line["delivered_qty"] or 0)
+            po_unit = (line["unit"] or "").strip()
+            cost = float(line["per_unit_cost"])
+
+            existing_mat = existing_by_name.get(norm)
+            if existing_mat:
+                inv_unit = (existing_mat["unit"] or "").strip()
+                add_qty = _receipt_qty(pending_qty, po_unit, inv_unit, mat_name, unit_warnings)
+                entry = stock_add.setdefault(int(existing_mat["id"]), {"qty": 0.0, "cost": cost})
+                entry["qty"] += add_qty
+                entry["cost"] = cost  # last line of the PO sets the cost, as before
+            elif norm in created:
+                # An earlier line of this same PO created the material. The old
+                # per-line SELECT would have found that row, so convert against
+                # the unit it was created with rather than inserting twice.
+                new_row = created[norm]
+                add_qty = _receipt_qty(pending_qty, po_unit, new_row["unit"], mat_name, unit_warnings)
+                new_row["qty"] += add_qty
+                new_row["cost"] = cost
+            else:
+                created[norm] = {
+                    "name": mat_name,
+                    "unit": po_unit or "",
+                    "qty": pending_qty,
+                    "cost": cost,
+                }
+
+            delivered.append((int(line["id"]), total_qty))
+
+        if stock_add:
+            db.execute(
+                text(
+                    """
+                    UPDATE materials m
+                    SET length_weight_nos = m.length_weight_nos + a.qty,
+                        per_unit_cost = a.cost,
+                        updated_at = now()
+                    FROM unnest(CAST(:mids AS bigint[]), CAST(:qtys AS double precision[]),
+                                CAST(:costs AS double precision[])) AS a(mid, qty, cost)
+                    WHERE m.id = a.mid
+                    """
+                ),
+                {
+                    "mids": list(stock_add.keys()),
+                    "qtys": [v["qty"] for v in stock_add.values()],
+                    "costs": [v["cost"] for v in stock_add.values()],
+                },
+            )
+
+        if created:
+            rows = list(created.values())
+            db.execute(
+                text(
+                    """
+                    INSERT INTO materials (name, length_weight_nos, unit, per_unit_cost)
+                    SELECT name, qty, unit, cost
+                    FROM unnest(CAST(:names AS text[]), CAST(:qtys AS double precision[]),
+                                CAST(:units AS text[]), CAST(:costs AS double precision[]))
+                         AS t(name, qty, unit, cost)
+                    """
+                ),
+                {
+                    "names": [r["name"] for r in rows],
+                    "qtys": [r["qty"] for r in rows],
+                    "units": [r["unit"] for r in rows],
+                    "costs": [r["cost"] for r in rows],
+                },
+            )
+
+        if delivered:
+            db.execute(
+                text(
+                    """
+                    UPDATE purchase_order_lines p
+                    SET delivered_qty = d.qty
+                    FROM unnest(CAST(:ids AS bigint[]), CAST(:qtys AS double precision[]))
+                         AS d(id, qty)
+                    WHERE p.id = d.id
+                    """
+                ),
+                {"ids": [i for i, _ in delivered], "qtys": [q for _, q in delivered]},
+            )
 
     db.execute(
         text("UPDATE purchase_orders SET status = :s, updated_at = now() WHERE id = :id RETURNING id"),
@@ -576,44 +702,123 @@ def receive_po_items(
 
     unit_warnings: List[dict] = []
 
-    for item in body.items:
-        if item.receive_qty <= 0: continue
-        line = lines_map.get(item.line_id)
-        if not line: continue
+    receiving = [
+        i for i in body.items
+        if i.receive_qty > 0 and lines_map.get(i.line_id) is not None
+    ]
 
+    # Same batching as the status->4 receipt above: materials are resolved in
+    # one query and the receipt is written back in three, instead of three
+    # round trips per received line.
+    existing_by_name: dict = {}
+    if receiving:
+        names = sorted({lines_map[i.line_id]["material_name"].strip().lower() for i in receiving})
+        for m in db.execute(
+            text(
+                """
+                SELECT id, unit, LOWER(TRIM(name)) AS norm
+                FROM materials
+                WHERE id IN (
+                    SELECT MIN(id) FROM materials
+                    WHERE LOWER(TRIM(name)) = ANY(:names)
+                    GROUP BY LOWER(TRIM(name))
+                )
+                """
+            ),
+            {"names": names},
+        ).mappings():
+            existing_by_name[m["norm"]] = m
+
+    stock_add: dict = {}
+    created: dict = {}
+    # Keyed by line id: the same line may be received twice in one request, and
+    # `UPDATE ... FROM unnest(...)` would otherwise match that row against two
+    # source rows and apply an arbitrary one. The running total in lines_map is
+    # the value the old per-item UPDATE would have left behind.
+    delivered: dict = {}
+
+    for item in receiving:
+        line = lines_map[item.line_id]
         mat_name = line["material_name"].strip()
+        norm = mat_name.lower()
         receive_qty = float(item.receive_qty)
         po_unit = (line["unit"] or "").strip()
+        cost = float(line["per_unit_cost"])
 
-        # Apply unit conversion if existing inventory uses a different compatible unit
-        existing_mat = db.execute(
-            text("SELECT id, unit FROM materials WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1"),
-            {"name": mat_name}
-        ).mappings().first()
+        existing_mat = existing_by_name.get(norm)
         if existing_mat:
             inv_unit = (existing_mat["unit"] or "").strip()
             add_qty = _receipt_qty(receive_qty, po_unit, inv_unit, mat_name, unit_warnings)
-            db.execute(
-                text(
-                    "UPDATE materials SET length_weight_nos = length_weight_nos + :qty, "
-                    "per_unit_cost = :cost, updated_at = now() "
-                    "WHERE id = :mid"
-                ),
-                {"qty": add_qty, "cost": float(line["per_unit_cost"]), "mid": existing_mat["id"]}
-            )
+            entry = stock_add.setdefault(int(existing_mat["id"]), {"qty": 0.0, "cost": cost})
+            entry["qty"] += add_qty
+            entry["cost"] = cost
+        elif norm in created:
+            # An earlier item of this receipt created the material; the old
+            # per-item SELECT would have found it by now.
+            new_row = created[norm]
+            add_qty = _receipt_qty(receive_qty, po_unit, new_row["unit"], mat_name, unit_warnings)
+            new_row["qty"] += add_qty
+            new_row["cost"] = cost
         else:
-            db.execute(
-                text("INSERT INTO materials (name, length_weight_nos, unit, per_unit_cost) VALUES (:name, :qty, :unit, :cost)"),
-                {"name": mat_name, "qty": receive_qty, "unit": po_unit or "", "cost": float(line["per_unit_cost"])}
-            )
+            created[norm] = {"name": mat_name, "unit": po_unit or "", "qty": receive_qty, "cost": cost}
 
-        # Update line delivered_qty
         new_del = float(line["delivered_qty"] or 0) + receive_qty
-        db.execute(
-            text("UPDATE purchase_order_lines SET delivered_qty = :qty WHERE id = :line_id"),
-            {"qty": new_del, "line_id": item.line_id}
-        )
+        delivered[int(item.line_id)] = new_del
         lines_map[item.line_id]["delivered_qty"] = new_del
+
+    if stock_add:
+        db.execute(
+            text(
+                """
+                UPDATE materials m
+                SET length_weight_nos = m.length_weight_nos + a.qty,
+                    per_unit_cost = a.cost,
+                    updated_at = now()
+                FROM unnest(CAST(:mids AS bigint[]), CAST(:qtys AS double precision[]),
+                            CAST(:costs AS double precision[])) AS a(mid, qty, cost)
+                WHERE m.id = a.mid
+                """
+            ),
+            {
+                "mids": list(stock_add.keys()),
+                "qtys": [v["qty"] for v in stock_add.values()],
+                "costs": [v["cost"] for v in stock_add.values()],
+            },
+        )
+
+    if created:
+        rows = list(created.values())
+        db.execute(
+            text(
+                """
+                INSERT INTO materials (name, length_weight_nos, unit, per_unit_cost)
+                SELECT name, qty, unit, cost
+                FROM unnest(CAST(:names AS text[]), CAST(:qtys AS double precision[]),
+                            CAST(:units AS text[]), CAST(:costs AS double precision[]))
+                     AS t(name, qty, unit, cost)
+                """
+            ),
+            {
+                "names": [r["name"] for r in rows],
+                "qtys": [r["qty"] for r in rows],
+                "units": [r["unit"] for r in rows],
+                "costs": [r["cost"] for r in rows],
+            },
+        )
+
+    if delivered:
+        db.execute(
+            text(
+                """
+                UPDATE purchase_order_lines p
+                SET delivered_qty = d.qty
+                FROM unnest(CAST(:ids AS bigint[]), CAST(:qtys AS double precision[]))
+                     AS d(id, qty)
+                WHERE p.id = d.id
+                """
+            ),
+            {"ids": list(delivered.keys()), "qtys": list(delivered.values())},
+        )
 
     # Append new bill/challan numbers (deduplicated)
     new_bns = [b.strip() for b in body.bill_numbers_to_add if b.strip()]

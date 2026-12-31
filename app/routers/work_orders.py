@@ -88,20 +88,31 @@ def _load_wo(db: Session, wo_id: int) -> dict:
 
 
 def _compute_materials(db: Session, products: list) -> list:
+    if not products:
+        return []
+    # One query for every product line. Previously this ran a query per
+    # product, which costs a full DB round trip each (~300 ms to the Supabase
+    # pooler), so a 40-line work order spent ~12 s waiting on the network.
+    boq_rows = db.execute(
+        text(
+            """
+            SELECT r.product_id, b.name, b.section_size, b.units,
+                   b.quantity AS qty_per_unit, b.total_quantity_consumed
+            FROM bill_of_quantities b
+            JOIN product_bill_of_quantity_relations r ON r.bill_of_quantity_id = b.id
+            WHERE r.product_id = ANY(:pids)
+            """
+        ),
+        {"pids": [p["product_id"] for p in products]},
+    ).mappings().all()
+
+    lines_by_product: dict = {}
+    for b in boq_rows:
+        lines_by_product.setdefault(b["product_id"], []).append(b)
+
     mats_dict: dict = {}
     for p in products:
-        boq_lines = db.execute(
-            text(
-                """
-                SELECT b.name, b.section_size, b.units, b.quantity AS qty_per_unit, b.total_quantity_consumed
-                FROM bill_of_quantities b
-                JOIN product_bill_of_quantity_relations r ON r.bill_of_quantity_id = b.id
-                WHERE r.product_id = :pid
-                """
-            ),
-            {"pid": p["product_id"]},
-        ).mappings().all()
-        for b in boq_lines:
+        for b in lines_by_product.get(p["product_id"], ()):
             ss = float(b["section_size"] or 0)
             key = (b["name"], ss)
             total = float(b["total_quantity_consumed"]) * float(p["quantity"])
@@ -116,6 +127,44 @@ def _compute_materials(db: Session, products: list) -> list:
                     "total_required": round(total, 4),
                 }
     return list(mats_dict.values())
+
+
+def _replace_wo_products(db: Session, wo_id: int, products: list) -> None:
+    """Validate and insert a work order's product lines in two queries total.
+
+    Previously this validated and inserted one product at a time, costing two
+    DB round trips per line. Error messages and their ordering are unchanged:
+    the first duplicate and the first unknown product still decide the 400.
+    """
+    seen: set[int] = set()
+    for p in products:
+        if p.product_id in seen:
+            db.rollback()
+            raise HTTPException(400, "Duplicate product in work order")
+        seen.add(p.product_id)
+
+    if not products:
+        return
+
+    pids = [p.product_id for p in products]
+    found = {r[0] for r in db.execute(
+        text("SELECT id FROM products WHERE id = ANY(:pids)"), {"pids": pids}
+    )}
+    for pid in pids:
+        if pid not in found:
+            db.rollback()
+            raise HTTPException(400, f"Product {pid} not found")
+
+    db.execute(
+        text(
+            """
+            INSERT INTO work_order_products (work_order_id, product_id, quantity)
+            SELECT :wid, pid, qty
+            FROM unnest(CAST(:pids AS bigint[]), CAST(:qtys AS double precision[])) AS t(pid, qty)
+            """
+        ),
+        {"wid": wo_id, "pids": pids, "qtys": [float(p.quantity) for p in products]},
+    )
 
 
 @router.get("")
@@ -295,25 +344,7 @@ def create_wo(
     ).first()
     wid = row[0]
 
-    seen: set[int] = set()
-    for p in body.products:
-        if p.product_id in seen:
-            db.rollback()
-            raise HTTPException(400, "Duplicate product in work order")
-        seen.add(p.product_id)
-        pr = db.execute(text("SELECT id FROM products WHERE id = :id"), {"id": p.product_id}).first()
-        if not pr:
-            db.rollback()
-            raise HTTPException(400, f"Product {p.product_id} not found")
-        db.execute(
-            text(
-                """
-                INSERT INTO work_order_products (work_order_id, product_id, quantity)
-                VALUES (:wid, :pid, :qty)
-                """
-            ),
-            {"wid": wid, "pid": p.product_id, "qty": p.quantity},
-        )
+    _replace_wo_products(db, wid, body.products)
 
     db.commit()
     cache_bust("wo")
@@ -368,20 +399,7 @@ def update_wo(
 
     if current["status"] != "completed":
         db.execute(text("DELETE FROM work_order_products WHERE work_order_id = :id"), {"id": wo_id})
-        seen: set[int] = set()
-        for p in body.products:
-            if p.product_id in seen:
-                db.rollback()
-                raise HTTPException(400, "Duplicate product in work order")
-            seen.add(p.product_id)
-            pr = db.execute(text("SELECT id FROM products WHERE id = :id"), {"id": p.product_id}).first()
-            if not pr:
-                db.rollback()
-                raise HTTPException(400, f"Product {p.product_id} not found")
-            db.execute(
-                text("INSERT INTO work_order_products (work_order_id, product_id, quantity) VALUES (:wid, :pid, :qty)"),
-                {"wid": wo_id, "pid": p.product_id, "qty": p.quantity},
-            )
+        _replace_wo_products(db, wo_id, body.products)
 
     db.commit()
     cache_bust("wo")
@@ -432,31 +450,58 @@ def patch_status(
         unknown_materials: list[str] = []
         unconvertible: dict[str, str] = {}
 
-        for p in wo["products"]:
-            boq_lines = db.execute(
+        # Both lookups below used to run inside the per-product / per-BOQ-line
+        # loops, costing a DB round trip each (~300 ms to the Supabase pooler).
+        # A 40-product work order with 12 BOQ lines each issued ~520 queries,
+        # so completing it took minutes. Both are now fetched in one query.
+        pids = [p["product_id"] for p in wo["products"]]
+        boq_by_product: dict = {}
+        if pids:
+            for b in db.execute(
                 text(
                     """
-                    SELECT b.name, b.units AS boq_unit, b.total_quantity_consumed
+                    SELECT r.product_id, b.name, b.units AS boq_unit, b.total_quantity_consumed
                     FROM bill_of_quantities b
                     JOIN product_bill_of_quantity_relations r ON r.bill_of_quantity_id = b.id
-                    WHERE r.product_id = :pid
+                    WHERE r.product_id = ANY(:pids)
                     """
                 ),
-                {"pid": p["product_id"]}
-            ).mappings().all()
+                {"pids": pids},
+            ).mappings():
+                boq_by_product.setdefault(b["product_id"], []).append(b)
 
-            for b in boq_lines:
+        # Lock every material this work order touches in one statement. Taking
+        # the locks in a single id-ordered pass also avoids the deadlock risk of
+        # grabbing them one at a time in BOQ order. Picking MIN(id) per name
+        # makes the choice deterministic where inventory holds duplicate names
+        # (the old per-row `LIMIT 1` with no ORDER BY picked an arbitrary one).
+        mat_names = sorted({str(b["name"]) for lines in boq_by_product.values() for b in lines})
+        mats_by_name: dict = {}
+        if mat_names:
+            for m in db.execute(
+                text(
+                    """
+                    SELECT id, name, unit, length_weight_nos, LOWER(TRIM(name)) AS norm
+                    FROM materials
+                    WHERE id IN (
+                        SELECT MIN(id) FROM materials
+                        WHERE LOWER(TRIM(name)) = ANY(:names)
+                        GROUP BY LOWER(TRIM(name))
+                    )
+                    ORDER BY id
+                    FOR UPDATE
+                    """
+                ),
+                {"names": [n.strip().lower() for n in mat_names]},
+            ).mappings():
+                mats_by_name[m["norm"]] = m
+
+        for p in wo["products"]:
+            for b in boq_by_product.get(p["product_id"], ()):
                 raw_deduction = float(b["total_quantity_consumed"]) * float(p["quantity"])
                 boq_unit = (b["boq_unit"] or "").strip()
 
-                # Look up the material's inventory unit for conversion
-                existing_mat = db.execute(
-                    text(
-                        "SELECT id, name, unit, length_weight_nos FROM materials "
-                        "WHERE LOWER(TRIM(name)) = LOWER(TRIM(:mname)) LIMIT 1 FOR UPDATE"
-                    ),
-                    {"mname": b["name"]}
-                ).mappings().first()
+                existing_mat = mats_by_name.get(str(b["name"]).strip().lower())
 
                 if not existing_mat:
                     # Previously skipped silently, which under-consumed stock
@@ -525,13 +570,21 @@ def patch_status(
             )
             raise HTTPException(400, f"Insufficient material stock — {detail}")
 
-        for mid, e in needed.items():
+        if needed:
             db.execute(
                 text(
-                    "UPDATE materials SET length_weight_nos = length_weight_nos - :deduct "
-                    "WHERE id = :mid"
+                    """
+                    UPDATE materials m
+                    SET length_weight_nos = m.length_weight_nos - d.deduct
+                    FROM unnest(CAST(:mids AS bigint[]), CAST(:deducts AS double precision[]))
+                         AS d(mid, deduct)
+                    WHERE m.id = d.mid
+                    """
                 ),
-                {"deduct": e["required"], "mid": mid}
+                {
+                    "mids": list(needed.keys()),
+                    "deducts": [e["required"] for e in needed.values()],
+                },
             )
 
         # ------------------------------------------------------------------
@@ -541,37 +594,47 @@ def patch_status(
         # quantity it issues. Producing the full ordered quantity again here
         # double-counted output: a fully-issued work order that was then
         # completed created its goods twice while consuming materials once.
-        for p in wo["products"]:
-            outstanding = float(p["remaining_qty"])
-            if outstanding <= 1e-9:
-                continue  # already issued to finished goods in full
+        outstanding_by_pid = {
+            p["product_id"]: float(p["remaining_qty"])
+            for p in wo["products"]
+            if float(p["remaining_qty"]) > 1e-9  # the rest are already issued in full
+        }
 
-            p_info = db.execute(
-                text("SELECT name, product_code, category FROM products WHERE id = :pid"),
-                {"pid": p["product_id"]}
-            ).mappings().first()
+        if outstanding_by_pid:
+            # One lookup and one insert for every produced line, instead of two
+            # round trips each.
+            p_infos = db.execute(
+                text(
+                    "SELECT id, name, product_code, category FROM products "
+                    "WHERE id = ANY(:pids)"
+                ),
+                {"pids": list(outstanding_by_pid)},
+            ).mappings().all()
 
-            if p_info:
+            if p_infos:
                 db.execute(
                     text(
                         """
                         INSERT INTO finished_goods (
                             product_name, product_code, product_category, quantity_in_stock,
                             work_order_id, work_order_number, party_name, completion_date
-                        ) VALUES (
-                            :pname, :pcode, :pcat, :qty, :woid, :wonum, :party, CURRENT_DATE
                         )
+                        SELECT pname, pcode, pcat, qty, :woid, :wonum, :party, CURRENT_DATE
+                        FROM unnest(
+                            CAST(:pnames AS text[]), CAST(:pcodes AS text[]),
+                            CAST(:pcats AS text[]), CAST(:qtys AS double precision[])
+                        ) AS t(pname, pcode, pcat, qty)
                         """
                     ),
                     {
-                        "pname": p_info["name"],
-                        "pcode": p_info["product_code"],
-                        "pcat": p_info["category"],
-                        "qty": outstanding,
+                        "pnames": [i["name"] for i in p_infos],
+                        "pcodes": [i["product_code"] for i in p_infos],
+                        "pcats": [i["category"] for i in p_infos],
+                        "qtys": [outstanding_by_pid[i["id"]] for i in p_infos],
                         "woid": wo_id,
                         "wonum": wo["work_order_number"],
-                        "party": wo["party_name"]
-                    }
+                        "party": wo["party_name"],
+                    },
                 )
 
     db.execute(
@@ -628,6 +691,8 @@ def issue_products(
         ).mappings().all()
     }
 
+    # Validate every line before writing anything, so the first bad line still
+    # decides the 400 and nothing is inserted on a rejected request.
     for item in body.items:
         if item.product_id not in wp_rows:
             raise HTTPException(400, f"Product id {item.product_id} is not part of this work order.")
@@ -639,45 +704,58 @@ def issue_products(
                 f"Cannot issue {item.quantity} of '{item.product_name}' — only {remaining:.4g} remaining.",
             )
 
+    if body.items:
+        # Three round trips per issued line became three in total.
         db.execute(
             text(
                 """
                 INSERT INTO work_order_product_issues
                     (work_order_id, product_id, product_name, quantity_issued, notes)
-                VALUES (:wid, :pid, :pname, :qty, :notes)
+                SELECT :wid, pid, pname, qty, notes
+                FROM unnest(
+                    CAST(:pids AS bigint[]), CAST(:pnames AS text[]),
+                    CAST(:qtys AS double precision[]), CAST(:notes AS text[])
+                ) AS t(pid, pname, qty, notes)
                 """
             ),
             {
                 "wid": wo_id,
-                "pid": item.product_id,
-                "pname": item.product_name,
-                "qty": item.quantity,
-                "notes": item.notes,
+                "pids": [i.product_id for i in body.items],
+                "pnames": [i.product_name for i in body.items],
+                "qtys": [float(i.quantity) for i in body.items],
+                "notes": [i.notes for i in body.items],
             },
         )
 
-        p_info = db.execute(
-            text("SELECT name, product_code, category FROM products WHERE id = :pid"),
-            {"pid": item.product_id},
-        ).mappings().first()
+        p_infos = {
+            r["id"]: r
+            for r in db.execute(
+                text("SELECT id, name, product_code, category FROM products WHERE id = ANY(:pids)"),
+                {"pids": [i.product_id for i in body.items]},
+            ).mappings()
+        }
 
-        if p_info:
+        produced = [(i, p_infos[i.product_id]) for i in body.items if i.product_id in p_infos]
+        if produced:
             db.execute(
                 text(
                     """
                     INSERT INTO finished_goods (
                         product_name, product_code, product_category, quantity_in_stock,
                         work_order_id, work_order_number, party_name, completion_date
-                    ) VALUES (
-                        :pname, :pcode, :pcat, :qty, :woid, :wonum, :party, CURRENT_DATE
                     )
+                    SELECT pname, pcode, pcat, qty, :woid, :wonum, :party, CURRENT_DATE
+                    FROM unnest(
+                        CAST(:pnames AS text[]), CAST(:pcodes AS text[]),
+                        CAST(:pcats AS text[]), CAST(:qtys AS double precision[])
+                    ) AS t(pname, pcode, pcat, qty)
                     """
                 ),
                 {
-                    "pname": p_info["name"],
-                    "pcode": p_info["product_code"],
-                    "pcat": p_info["category"],
-                    "qty": item.quantity,
+                    "pnames": [p["name"] for _, p in produced],
+                    "pcodes": [p["product_code"] for _, p in produced],
+                    "pcats": [p["category"] for _, p in produced],
+                    "qtys": [float(i.quantity) for i, _ in produced],
                     "woid": wo_id,
                     "wonum": wo_row["work_order_number"],
                     "party": wo_row["party_name"],

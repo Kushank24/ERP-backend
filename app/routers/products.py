@@ -70,6 +70,62 @@ class BoqLinePatch(BaseModel):
     quantity: Optional[float] = Field(default=None, gt=0)
 
 
+def _insert_boq_lines(db: Session, product_id: int, lines) -> None:
+    """Insert a product's BOQ lines and link them, in one statement.
+
+    Each line used to cost two round trips (insert the line, then insert the
+    relation), so a 12-line bill of quantities spent ~24 round trips — several
+    seconds against the Supabase pooler. The CTE inserts every line and links
+    the returned ids in a single query.
+
+    Accepts either the request models or the plain dicts the bulk importer
+    builds, so both paths share one definition of the insert.
+    """
+    if not lines:
+        return
+
+    def field(line, name):
+        return line[name] if isinstance(line, dict) else getattr(line, name)
+
+    lines = [
+        {
+            "name": str(field(l, "name")).strip(),
+            "section_size": float(field(l, "section_size")),
+            "units": str(field(l, "units")).strip(),
+            "quantity": float(field(l, "quantity")),
+        }
+        for l in lines
+    ]
+
+    db.execute(
+        text(
+            """
+            WITH ins AS (
+                INSERT INTO bill_of_quantities
+                    (name, section_size, units, quantity, total_quantity_consumed)
+                SELECT name, ss, units, qty, tq
+                FROM unnest(CAST(:names AS text[]), CAST(:sss AS double precision[]),
+                            CAST(:units AS text[]), CAST(:qtys AS double precision[]),
+                            CAST(:tqs AS double precision[])) AS t(name, ss, units, qty, tq)
+                RETURNING id
+            )
+            INSERT INTO product_bill_of_quantity_relations (product_id, bill_of_quantity_id)
+            SELECT :pid, id FROM ins
+            """
+        ),
+        {
+            "pid": product_id,
+            "names": [l["name"] for l in lines],
+            "sss": [l["section_size"] for l in lines],
+            "units": [l["units"] for l in lines],
+            "qtys": [l["quantity"] for l in lines],
+            "tqs": [
+                float(total_quantity_consumed(l["section_size"], l["quantity"])) for l in lines
+            ],
+        },
+    )
+
+
 def _load_boq(db: Session, product_id: int) -> list[dict]:
     rows = db.execute(
         text(
@@ -334,13 +390,19 @@ def set_product_specifications(
         text("DELETE FROM product_specifications WHERE product_id = :pid"),
         {"pid": product_id},
     )
-    for order, spec_id in enumerate(dict.fromkeys(body.specification_ids)):
+    spec_ids = list(dict.fromkeys(body.specification_ids))
+    if spec_ids:
+        # One insert for the whole list; display_order still follows the order
+        # the ids arrived in.
         db.execute(
-            text("""
+            text(
+                """
                 INSERT INTO product_specifications (product_id, specification_id, display_order)
-                VALUES (:pid, :sid, :ord)
-            """),
-            {"pid": product_id, "sid": spec_id, "ord": order},
+                SELECT :pid, sid, ord - 1
+                FROM unnest(CAST(:sids AS bigint[])) WITH ORDINALITY AS t(sid, ord)
+                """
+            ),
+            {"pid": product_id, "sids": spec_ids},
         )
     db.commit()
     cache_bust("products")
@@ -472,33 +534,8 @@ def create_product(
             db.rollback()
             raise HTTPException(400, f"Duplicate BOQ line for {line.name} / {line.section_size}")
         seen.add(key)
-        tq = total_quantity_consumed(line.section_size, line.quantity)
-        boq = db.execute(
-            text(
-                """
-                INSERT INTO bill_of_quantities (name, section_size, units, quantity, total_quantity_consumed)
-                VALUES (:name, :ss, :units, :qty, :tq)
-                RETURNING id
-                """
-            ),
-            {
-                "name": line.name.strip(),
-                "ss": line.section_size,
-                "units": line.units.strip(),
-                "qty": line.quantity,
-                "tq": tq,
-            },
-        ).first()
-        bid = boq[0]
-        db.execute(
-            text(
-                """
-                INSERT INTO product_bill_of_quantity_relations (product_id, bill_of_quantity_id)
-                VALUES (:pid, :bid)
-                """
-            ),
-            {"pid": pid, "bid": bid},
-        )
+
+    _insert_boq_lines(db, pid, body.boq_lines)
 
     db.commit()
     cache_bust("products")
@@ -788,12 +825,22 @@ async def bulk_upload_products(
     created_names: list[str] = []
     skipped_names: list[str] = []
 
+    # Which of the uploaded products already exist, in one query rather than a
+    # per-product SELECT. Each product is still inserted and committed on its
+    # own, so a failure part-way through leaves the earlier rows imported just
+    # as it did before.
+    already: set = set()
+    if products_map:
+        already = {
+            r[0]
+            for r in db.execute(
+                text("SELECT name FROM products WHERE name = ANY(:names)"),
+                {"names": [p["name"] for p in products_map.values()]},
+            )
+        }
+
     for prod_name, pdata in products_map.items():
-        existing = db.execute(
-            text("SELECT id FROM products WHERE name = :name"),
-            {"name": pdata["name"]},
-        ).first()
-        if existing:
+        if pdata["name"] in already:
             skipped_names.append(prod_name)
             continue
         pr = db.execute(
@@ -807,27 +854,17 @@ async def bulk_upload_products(
             {"name": pdata["name"], "code": pdata["product_code"], "cat": pdata["category"], "price": pdata["default_unit_price"]},
         ).first()
         pid = pr[0]
+
         seen: set[tuple] = set()
+        unique_lines = []
         for line in pdata["boq_lines"]:
             key = (line["name"], float(line["section_size"]))
             if key in seen:
                 continue
             seen.add(key)
-            tq = total_quantity_consumed(line["section_size"], line["quantity"])
-            boq = db.execute(
-                text(
-                    """
-                    INSERT INTO bill_of_quantities (name, section_size, units, quantity, total_quantity_consumed)
-                    VALUES (:name, :ss, :units, :qty, :tq)
-                    RETURNING id
-                    """
-                ),
-                {"name": line["name"], "ss": line["section_size"], "units": line["units"], "qty": line["quantity"], "tq": tq},
-            ).first()
-            db.execute(
-                text("INSERT INTO product_bill_of_quantity_relations (product_id, bill_of_quantity_id) VALUES (:pid, :bid)"),
-                {"pid": pid, "bid": boq[0]},
-            )
+            unique_lines.append(line)
+
+        _insert_boq_lines(db, pid, unique_lines)
         db.commit()
         created_names.append(prod_name)
 

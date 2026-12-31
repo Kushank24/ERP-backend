@@ -7,6 +7,7 @@ from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..cache import cache_bust, cache_get, cache_set
 from ..db import get_db
 from ..deps import get_current_user, require_module
+from ..pdf_service import PDFGenerationService
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
 
@@ -180,21 +182,12 @@ def update_employee(
 # MONTH GRID
 # ─────────────────────────────────────────────────────────────────────────────
 
-@router.get("")
-def month_grid(
-    month: Optional[str] = Query(default=None, description="YYYY-MM; defaults to the current month"),
-    include_inactive: bool = Query(default=False),
-    db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user),
-):
-    """One row per employee with that month's marks and per-status totals."""
-    _ = user
-    year, mon = _parse_month(month)
-    key = f"attendance:grid:{year}-{mon:02d}:{include_inactive}"
-    cached = cache_get(key)
-    if cached is not None:
-        return cached
+def _build_month_grid(db: Session, year: int, mon: int, include_inactive: bool) -> dict:
+    """One row per employee with that month's marks and per-status totals.
 
+    Shared by the JSON grid and the printable PDF so the sheet on screen and
+    the sheet on paper can never disagree.
+    """
     days_in_month = calendar.monthrange(year, mon)[1]
     days = []
     for d in range(1, days_in_month + 1):
@@ -244,15 +237,54 @@ def month_grid(
             groups.append({"group": emp["employee_group"], "employees": []})
         groups[-1]["employees"].append(emp)
 
-    result = {
+    return {
         "month":         f"{year}-{mon:02d}",
         "days":          days,
         "statuses":      list(STATUSES),
         "groups":        groups,
         "employee_count": len(employees),
     }
+
+
+@router.get("")
+def month_grid(
+    month: Optional[str] = Query(default=None, description="YYYY-MM; defaults to the current month"),
+    include_inactive: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """One row per employee with that month's marks and per-status totals."""
+    _ = user
+    year, mon = _parse_month(month)
+    key = f"attendance:grid:{year}-{mon:02d}:{include_inactive}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+
+    result = _build_month_grid(db, year, mon, include_inactive)
     cache_set(key, result, ttl=120)
     return result
+
+
+@router.get("/pdf")
+def month_grid_pdf(
+    month: Optional[str] = Query(default=None, description="YYYY-MM; defaults to the current month"),
+    include_inactive: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """The same month grid as a printable landscape sheet."""
+    _ = user
+    year, mon = _parse_month(month)
+    grid = _build_month_grid(db, year, mon, include_inactive)
+
+    buf = PDFGenerationService().generate_attendance_pdf(grid)
+    filename = f"Attendance-{year}-{mon:02d}.pdf"
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

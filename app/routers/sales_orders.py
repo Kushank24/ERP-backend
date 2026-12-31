@@ -589,11 +589,30 @@ def send_email(
 def list_so(
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
+    limit: Optional[int] = Query(
+        default=None,
+        ge=1,
+        le=1000,
+        description="Omit to return every matching order.",
+    ),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
+    """List sales orders, newest first.
+
+    Returns ``{"data": [...], "total": n}`` like the work-order list, where
+    ``total`` counts every order matching the date range, not just the page.
+
+    ``limit`` defaults to unbounded rather than to a page size. The sales-order
+    screen filters and sorts the list in the browser, so a default page would
+    silently narrow those filters to whatever the first page happened to hold —
+    searching for an invoice would miss it. A caller that wants a page asks for
+    one; when the screen moves its filters and sort to this endpoint, the
+    default can become a page size.
+    """
     _ = user
-    key = f"so:list:{date_from}:{date_to}"
+    key = f"so:list:{date_from}:{date_to}:{limit}:{offset}"
     cached = cache_get(key)
     if cached is not None:
         return cached
@@ -606,6 +625,18 @@ def list_so(
         conds.append("created_at::date <= :date_to")
         params["date_to"] = date_to
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
+
+    total = db.execute(text(f"SELECT COUNT(*) FROM sales_orders {where}"), params).scalar()
+
+    window = ""
+    if limit is not None:
+        window = "LIMIT :limit OFFSET :offset"
+        params["limit"] = limit
+        params["offset"] = offset
+    elif offset:
+        window = "OFFSET :offset"
+        params["offset"] = offset
+
     rows = db.execute(
         text(f"""
             SELECT id, invoice_number, company_name, total_amount, status,
@@ -613,11 +644,12 @@ def list_so(
                    sales_date, created_at, payment_received, payment_amount,
                    email_last_sent_at
             FROM sales_orders {where}
-            ORDER BY created_at DESC NULLS LAST
+            ORDER BY created_at DESC NULLS LAST, id DESC
+            {window}
         """),
         params,
     ).mappings().all()
-    result = [dict(r) for r in rows]
+    result = {"data": [dict(r) for r in rows], "total": total}
     cache_set(key, result, ttl=180)
     return result
 

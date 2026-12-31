@@ -11,7 +11,7 @@ from typing import Any
 from .rounding import compute_round_off
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
+from reportlab.lib.pagesizes import landscape, letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image
@@ -1555,4 +1555,185 @@ class PDFGenerationService:
         pdf.build(elements)
         buffer.seek(0)
         logger.info("Generated BOQ PDF: %s", product.get("name"))
+        return buffer
+
+    def generate_attendance_pdf(self, grid: dict[str, Any]) -> io.BytesIO:
+        """Render a month's attendance sheet: employees down, days across.
+
+        Takes the same structure the attendance grid endpoint returns, so the
+        printed sheet and the on-screen one cannot drift apart.
+        """
+        from datetime import date as _date
+
+        DARK_BLUE = colors.HexColor("#1E3A5F")
+        LIGHT_BLUE = colors.HexColor("#EAF0F8")
+        SUNDAY_BG = colors.HexColor("#F0E6E6")
+        GRID_GREY = colors.HexColor("#BBBBBB")
+
+        days: list[dict] = grid.get("days") or []
+        statuses: list[str] = list(grid.get("statuses") or [])
+        groups: list[dict] = grid.get("groups") or []
+        month_label = str(grid.get("month") or "")
+        try:
+            y, m = month_label.split("-")
+            month_title = _date(int(y), int(m), 1).strftime("%B %Y")
+        except Exception:
+            month_title = month_label or "—"
+
+        buffer = io.BytesIO()
+        pdf = SimpleDocTemplate(
+            buffer,
+            pagesize=landscape(letter),
+            leftMargin=0.35 * inch,
+            rightMargin=0.35 * inch,
+            topMargin=0.4 * inch,
+            bottomMargin=0.4 * inch,
+            title=f"Attendance {month_title}",
+        )
+        elements: list = []
+
+        # ── Header ───────────────────────────────────────────────────
+        logo_cell: Any
+        try:
+            logo_cell = Image(self.logo_path, width=90, height=45)
+        except Exception:
+            logo_cell = Paragraph("<b>E-SAFE</b>", self.title_style)
+
+        title_st = ParagraphStyle("AttTitle", fontSize=16, fontName="Helvetica-Bold",
+                                  textColor=DARK_BLUE, alignment=2, leading=20)
+        sub_st = ParagraphStyle("AttSub", fontSize=8, fontName="Helvetica",
+                                textColor=colors.HexColor("#555555"), alignment=2)
+        hdr = Table(
+            [[logo_cell, [
+                Paragraph(f"ATTENDANCE — {escape(month_title).upper()}", title_st),
+                Paragraph("E-Safe Enterprises  |  G-176 Boranada Industrial Area, Jodhpur 342012", sub_st),
+                Paragraph(
+                    f"{grid.get('employee_count', 0)} employees  |  "
+                    f"Generated {_date.today().strftime('%d %b %Y')}", sub_st),
+            ]]],
+            colWidths=[100, None],
+        )
+        hdr.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        elements.append(hdr)
+        elements.append(Table([[""]], colWidths=[pdf.width],
+                              style=TableStyle([("LINEABOVE", (0, 0), (-1, -1), 2, DARK_BLUE)])))
+        elements.append(Spacer(1, 6))
+
+        # ── Column widths: name, one per day, one per status total ───
+        n_days, n_stat = len(days), len(statuses)
+        total_w = 24.0
+        name_w = max(70.0, pdf.width - (n_days * 15.5) - (n_stat * total_w))
+        day_w = (pdf.width - name_w - n_stat * total_w) / n_days if n_days else 0
+        col_widths = [name_w] + [day_w] * n_days + [total_w] * n_stat
+
+        head_day = [str(d["day"]) for d in days]
+        head_wd = [str(d["weekday"])[:1] for d in days]
+        data: list[list[Any]] = [
+            ["Employee"] + head_day + statuses,
+            [""] + head_wd + [""] * n_stat,
+        ]
+
+        sunday_cols = [i + 1 for i, d in enumerate(days) if d.get("is_sunday")]
+        group_rows: list[int] = []
+        style: list[tuple] = [
+            ("FONTNAME", (0, 0), (-1, 1), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 1), 6),
+            ("BACKGROUND", (0, 0), (-1, 1), LIGHT_BLUE),
+            ("TEXTCOLOR", (0, 0), (-1, 1), DARK_BLUE),
+            ("GRID", (0, 0), (-1, -1), 0.25, GRID_GREY),
+            ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+            ("LEFTPADDING", (1, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (1, 0), (-1, -1), 0),
+            ("LEFTPADDING", (0, 0), (0, -1), 4),
+        ]
+
+        # Names go in a Paragraph so a long one wraps inside its column; as a
+        # plain string it overflowed into the first day column.
+        name_st = ParagraphStyle("AttName", fontSize=6, fontName="Helvetica",
+                                 leading=7, textColor=colors.black)
+
+        for grp in groups:
+            employees = grp.get("employees") or []
+            if not employees:
+                continue
+            group_rows.append(len(data))
+            data.append([str(grp.get("group") or "—")] + [""] * (n_days + n_stat))
+            for emp in employees:
+                marks = emp.get("marks") or {}
+                totals = emp.get("totals") or {}
+                name = escape(str(emp.get("name") or "—"))
+                if not emp.get("active", True):
+                    name += ' <font color="#888888">(inactive)</font>'
+                data.append(
+                    [Paragraph(name, name_st)]
+                    + [str(marks.get(str(d["day"]), "")) for d in days]
+                    + [str(totals.get(s, 0) or "") for s in statuses]
+                )
+
+        if not groups:
+            data.append(["No employees"] + [""] * (n_days + n_stat))
+
+        for r in group_rows:
+            style += [
+                ("SPAN", (0, r), (-1, r)),
+                ("BACKGROUND", (0, r), (-1, r), DARK_BLUE),
+                ("TEXTCOLOR", (0, r), (-1, r), colors.white),
+                ("FONTNAME", (0, r), (-1, r), "Helvetica-Bold"),
+                ("FONTSIZE", (0, r), (-1, r), 7),
+                ("ALIGN", (0, r), (-1, r), "LEFT"),
+            ]
+        for c in sunday_cols:
+            style.append(("BACKGROUND", (c, 2), (c, -1), SUNDAY_BG))
+        # Group banners paint over the Sunday tint, so restore them afterwards.
+        for r in group_rows:
+            style.append(("BACKGROUND", (0, r), (-1, r), DARK_BLUE))
+
+        style += [
+            ("FONTSIZE", (0, 2), (-1, -1), 6),
+            ("FONTNAME", (0, 2), (0, -1), "Helvetica"),
+            ("FONTNAME", (n_days + 1, 2), (-1, -1), "Helvetica-Bold"),
+            ("LINEBEFORE", (n_days + 1, 0), (n_days + 1, -1), 1, DARK_BLUE),
+        ]
+
+        tbl = Table(data, colWidths=col_widths, repeatRows=2)
+        tbl.setStyle(TableStyle(style))
+        elements.append(tbl)
+
+        # ── Legend ───────────────────────────────────────────────────
+        elements.append(Spacer(1, 6))
+        legend_st = ParagraphStyle("AttLegend", fontSize=7, fontName="Helvetica",
+                                   textColor=colors.HexColor("#555555"))
+        elements.append(Paragraph(
+            "P = Present   ·   A = Absent   ·   S = Sunday   ·   H = Holiday   "
+            "·   SL = Sick Leave   ·   LW = Leave Without Pay",
+            legend_st,
+        ))
+
+        def _footer(canvas, doc) -> None:  # noqa: ANN001
+            """Drawn per page rather than appended as a flowable.
+
+            As a flowable it could not fit under a full month of rows and
+            spilled onto a second, otherwise blank, page.
+            """
+            canvas.saveState()
+            canvas.setFont("Helvetica", 7)
+            canvas.setFillColor(colors.HexColor("#888888"))
+            canvas.drawCentredString(
+                doc.pagesize[0] / 2.0,
+                0.22 * inch,
+                "E-Safe Enterprises  ·  G-176 Boranada Industrial Area, Jodhpur, Rajasthan 342012"
+                "  ·  GSTIN: 08AACFE4028Q1Z5",
+            )
+            canvas.restoreState()
+
+        pdf.build(elements, onFirstPage=_footer, onLaterPages=_footer)
+        buffer.seek(0)
+        logger.info("Generated attendance PDF for %s", month_label)
         return buffer
